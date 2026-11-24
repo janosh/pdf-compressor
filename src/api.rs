@@ -19,6 +19,11 @@ use crate::error::{Error, Result, io_err};
 pub const DEFAULT_API_URL: &str = "https://api.ilovepdf.com";
 /// Concurrent uploads per task. Bounded so big batches don't open dozens of connections.
 const PARALLEL_UPLOADS: usize = 4;
+/// iLovePDF bills compression at 10 credits per file: https://developer.ilovepdf.com/pricing
+const CREDITS_PER_FILE: i64 = 10;
+/// Files per iLovePDF task. The limit is undocumented: a task with 217 files was rejected
+/// ("Maximum number of files allowed per upload has exceeded") while 15 at a time worked.
+pub const MAX_FILES_PER_TASK: usize = 15;
 
 type Reply = std::result::Result<Response<Body>, ureq::Error>;
 
@@ -98,17 +103,17 @@ impl Client {
         req.header("Authorization", &self.auth_header)
     }
 
-    /// Files left in the current billing cycle.
-    pub fn remaining_credits(&self) -> Result<i64> {
+    /// Files the remaining credits of the current billing cycle can still compress.
+    pub fn remaining_files(&self) -> Result<i64> {
         let url = format!("{}/v1/info", self.base_url);
         let resp = self.authed(self.agent.get(&url)).call();
-        Ok(read_json::<InfoResponse>(&url, resp)?.remaining_credits)
+        Ok(read_json::<InfoResponse>(&url, resp)?.remaining_credits / CREDITS_PER_FILE)
     }
 
-    /// Compress `pdfs` in one iLovePDF task. Returns the compressed bytes of each input, in
-    /// input order. The server-side task is deleted afterwards, also when a step fails. A
-    /// failed deletion only warns on stderr (iLovePDF expires tasks anyway), so results
-    /// that already used up quota aren't thrown away.
+    /// Compress `pdfs` (at most `MAX_FILES_PER_TASK`) in one iLovePDF task. Returns the
+    /// compressed bytes of each input, in input order. The server-side task is deleted
+    /// afterwards, also when a step fails. A failed deletion only warns on stderr (iLovePDF
+    /// expires tasks anyway), so results that already used up quota aren't thrown away.
     pub fn compress(
         &self,
         pdfs: &[PathBuf],

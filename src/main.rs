@@ -39,7 +39,7 @@ struct Cli {
     inplace: bool,
 
     /// Appended to compressed file names. May be empty with --outdir.
-    #[arg(short, long, default_value = "-compressed")]
+    #[arg(short, long, default_value = compress::DEFAULT_SUFFIX)]
     suffix: String,
 
     /// Write compressed PDFs here instead of next to the originals.
@@ -107,8 +107,8 @@ fn run(cli: Cli) -> Result<bool> {
         return Ok(true);
     }
     if cli.report_quota {
-        let credits = client()?.remaining_credits()?;
-        println!("Remaining files in this billing cycle: {credits}");
+        let files = client()?.remaining_files()?;
+        println!("Remaining files in this billing cycle: {files}");
         return Ok(true);
     }
 
@@ -150,10 +150,10 @@ fn run(cli: Cli) -> Result<bool> {
         compress::check_stats_path(path)?;
     }
 
-    let stats = compress::compress_files(&client()?, &pdfs, &opts)?;
+    let (stats, stopped) = compress::compress_files(&client()?, &pdfs, &opts)?;
     status("");
     for (idx, stat) in stats.iter().enumerate() {
-        let counter = match stats.len() {
+        let counter = match pdfs.len() {
             1 => String::new(),
             n_files => format!("[{}/{n_files}] ", idx + 1),
         };
@@ -182,6 +182,14 @@ fn run(cli: Cli) -> Result<bool> {
 
     if let Some(path) = &cli.write_stats_path {
         compress::write_stats(&stats, path)?;
+    }
+    if let Some(err) = stopped {
+        eprintln!(
+            "stopped after {} of {} PDFs, the rest were left untouched",
+            stats.len(),
+            pdfs.len()
+        );
+        return Err(err);
     }
     Ok(!stats
         .iter()
@@ -213,7 +221,7 @@ fn report_line(stat: &FileStats, min_pct: u8) -> String {
         Action::ReplacedOriginal => {
             format!("{sizes}, {saved} = {pct:.0}% smaller. Original moved to the trash.")
         }
-        Action::Failed(err) => format!("{sizes}, failed to write: {err}"),
+        Action::Failed(err) => format!("{sizes}, failed: {err}"),
     }
 }
 

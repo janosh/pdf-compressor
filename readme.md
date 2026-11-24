@@ -42,7 +42,7 @@ pdf-compressor docs/ -o out/ -s "" # all PDFs under docs/ into out/ with origina
 pdf-compressor -i report.pdf      # replace original (moved to the system trash)
 ```
 
-All inputs are validated (output paths, stats file type, file existence) before anything is uploaded, so typos don't cost API quota. Uploads stream from disk, up to 4 at a time, with a progress line when run in a terminal.
+All inputs are validated (output paths, stats file type, file existence) before anything is uploaded, so typos don't cost API quota. Uploads stream from disk, up to 4 at a time, with a progress line when run in a terminal. More than 15 PDFs run as several iLovePDF tasks (the API rejects larger ones), each saved before the next starts, so running out of credits midway keeps the PDFs already compressed.
 
 ## Options
 
@@ -55,7 +55,7 @@ All inputs are validated (output paths, stats file type, file existence) before 
 | `--min-red/--min-size-reduction` | 10 with `-i`, else 0 | Only keep compressed files that are more than this many percent smaller.                                                  |
 | `--password`               |                 | Password for protected PDFs. All inputs share it; PDFs with different passwords must be compressed separately.                     |
 | `--set-api-key`            |                 | Save the iLovePDF public key. Can't be combined with other flags.                                                                   |
-| `--report-quota`           |                 | Print the number of remaining files in the current billing cycle.                                                                   |
+| `--report-quota`           |                 | Print how many more files the current billing cycle's credits can compress (iLovePDF charges 10 credits per file).                  |
 | `--write-stats-path`       |                 | Write per-file original vs compressed sizes and actions taken to a `.csv` file.                                          |
 | `-v/--version`             |                 | Print the version.                                                                                                                  |
 

@@ -103,7 +103,8 @@ impl MockServer {
         Self { url, requests }
     }
 
-    // Mock of a well-behaved iLovePDF: compresses input `idx` to `outputs[idx]`.
+    // Mock of a well-behaved iLovePDF: compresses input `idx` to `outputs[idx]`. Successive
+    // tasks are T1, T2, ... and each takes the next outputs after those of earlier tasks.
     // Multi-file downloads are ZIPs with entries in reverse order to exercise index mapping.
     pub fn ilovepdf(outputs: Vec<Vec<u8>>) -> Self {
         Self::ilovepdf_with(outputs, |_| None)
@@ -114,6 +115,16 @@ impl MockServer {
         outputs: Vec<Vec<u8>>,
         override_fn: impl Fn(&Request) -> Option<(u16, Vec<u8>)> + Send + Sync + 'static,
     ) -> Self {
+        // number of files processed by each task started so far, in task order
+        let task_sizes = Mutex::new(Vec::<usize>::new());
+        // 1-based number of the task a `.../T{n}` path or form value names
+        let task_num = |name: &str| -> usize {
+            name.rsplit('T')
+                .next()
+                .expect("T")
+                .parse()
+                .expect("task number")
+        };
         Self::start(move |req| {
             if let Some(resp) = override_fn(req) {
                 return resp;
@@ -123,9 +134,12 @@ impl MockServer {
             if path == "/v1/auth" {
                 json(serde_json::json!({"token": "tok"}))
             } else if path == "/v1/info" {
-                json(serde_json::json!({"remaining_credits": 42}))
+                json(serde_json::json!({"remaining_credits": 2105}))
             } else if path == "/v1/start/compress" {
-                json(serde_json::json!({"server": req.headers["host"], "task": "T1"}))
+                let mut sizes = task_sizes.lock().expect("lock");
+                sizes.push(0);
+                let task = format!("T{}", sizes.len());
+                json(serde_json::json!({"server": req.headers["host"], "task": task}))
             } else if path == "/v1/upload" {
                 // name the server file after the uploaded part's `{idx}.pdf` so the test can
                 // check uploads finishing out of order still map back to the right input
@@ -134,20 +148,25 @@ impl MockServer {
                 let idx: String = name.chars().take_while(char::is_ascii_digit).collect();
                 json(serde_json::json!({"server_filename": format!("srv{idx}")}))
             } else if path == "/v1/process" {
-                let n_files = req
-                    .form()
+                let form = req.form();
+                let n_files = form
                     .keys()
                     .filter(|key| key.ends_with("[server_filename]"))
                     .count();
+                task_sizes.lock().expect("lock")[task_num(&form["task"]) - 1] = n_files;
                 json(serde_json::json!({"output_filenumber": n_files, "download_filename": "x"}))
-            } else if path == "/v1/download/T1" {
-                if outputs.len() == 1 {
-                    (200, outputs[0].clone())
+            } else if let Some(task) = path.strip_prefix("/v1/download/") {
+                let sizes = task_sizes.lock().expect("lock");
+                let num = task_num(task);
+                let offset: usize = sizes[..num - 1].iter().sum();
+                let task_outputs = &outputs[offset..offset + sizes[num - 1]];
+                if task_outputs.len() == 1 {
+                    (200, task_outputs[0].clone())
                 } else {
                     (
                         200,
                         zip_entries(
-                            outputs
+                            task_outputs
                                 .iter()
                                 .enumerate()
                                 .rev()
@@ -155,7 +174,7 @@ impl MockServer {
                         ),
                     )
                 }
-            } else if path == "/v1/task/T1" && req.method == "DELETE" {
+            } else if path.starts_with("/v1/task/T") && req.method == "DELETE" {
                 json(serde_json::json!({}))
             } else {
                 (

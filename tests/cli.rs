@@ -61,7 +61,8 @@ fn set_api_key_persists_key_used_by_report_quota() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
-    assert_eq!(stdout(&out), "Remaining files in this billing cycle: 42\n");
+    // 2105 credits at 10 per compressed file
+    assert_eq!(stdout(&out), "Remaining files in this billing cycle: 210\n");
     assert_eq!(
         api.request("/v1/auth").form()["public_key"],
         "project_public_abc"
@@ -519,7 +520,7 @@ fn write_failure_is_per_file_and_stats_still_written() {
     );
     assert!(
         stderr(&out).contains(&format!(
-            "[2/2] '{}': 13.0KB -> 3.0B, failed to write",
+            "[2/2] '{}': 13.0KB -> 3.0B, failed: ",
             pdf_b.display()
         )),
         "{}",
@@ -624,4 +625,88 @@ fn uploads_run_in_parallel_and_stop_after_first_failure() {
         api.paths().last().map(String::as_str),
         Some("DELETE /v1/task/T1")
     );
+}
+
+#[test]
+fn inputs_beyond_one_task_run_in_batches_and_a_failed_batch_keeps_earlier_ones() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // 17 PDFs take two iLovePDF tasks of 15 and 2 files
+    for fail_second_task in [false, true] {
+        let tmp = TempDir::new();
+        for idx in 0..17 {
+            tmp.pdf(&format!("in/{idx:02}.pdf"));
+        }
+        let outputs: Vec<_> = (0..17)
+            .map(|idx| format!("%PDF-{idx}").into_bytes())
+            .collect();
+        let starts = AtomicUsize::new(0);
+        let api = MockServer::ilovepdf_with(outputs.clone(), move |req| {
+            let second_start =
+                req.path == "/v1/start/compress" && starts.fetch_add(1, Ordering::SeqCst) == 1;
+            (fail_second_task && second_start).then(|| {
+                let body = r#"{"message":"Sorry, you already used all your monthly credits."}"#;
+                (401, body.as_bytes().to_vec())
+            })
+        });
+        let (indir, outdir) = (tmp.path().join("in"), tmp.path().join("out"));
+        let stats = tmp.path().join("stats.csv");
+        let args = [
+            indir.to_str().unwrap(),
+            "-o",
+            outdir.to_str().unwrap(),
+            "-s",
+            "",
+            "--write-stats-path",
+            stats.to_str().unwrap(),
+        ];
+        let out = run_cli(tmp.path(), Some(&api), &args);
+        assert_eq!(out.status.success(), !fail_second_task, "{}", stderr(&out));
+
+        let files_per_task: Vec<_> = api
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|req| req.path == "/v1/process")
+            .map(|req| {
+                req.form()
+                    .keys()
+                    .filter(|key| key.ends_with("[server_filename]"))
+                    .count()
+            })
+            .collect();
+        let n_done = if fail_second_task { 15 } else { 17 };
+        assert_eq!(
+            files_per_task,
+            if fail_second_task {
+                vec![15]
+            } else {
+                vec![15, 2]
+            }
+        );
+        // each task's outputs land on its own inputs, and a failed task writes nothing
+        for (idx, expected) in outputs.iter().enumerate() {
+            let written = fs::read(outdir.join(format!("{idx:02}.pdf")));
+            if idx < n_done {
+                assert_eq!(&written.unwrap(), expected, "{idx}");
+            } else {
+                assert!(written.is_err(), "{idx}");
+            }
+        }
+        // the files a finished task paid for are still reported and recorded
+        assert!(stdout(&out).contains("[15/17] "), "{}", stdout(&out));
+        let stats_rows = fs::read_to_string(&stats).unwrap();
+        assert_eq!(
+            stats_rows
+                .lines()
+                .filter(|line| line.contains(".pdf"))
+                .count(),
+            n_done
+        );
+        if fail_second_task {
+            let err = stderr(&out);
+            assert!(err.contains("stopped after 15 of 17 PDFs"), "{err}");
+            assert!(err.contains("used all your monthly credits"), "{err}");
+        }
+    }
 }

@@ -8,3 +8,51 @@ build-backend = "maturin"
 name = "pdf-compressor"
 dynamic = ["version", "description", "readme", "license", "keywords", "authors", "urls"]
 license-files = ["license"]
+
+[tool.prek]
+default_install_hook_types = ["pre-commit", "commit-msg"]
+
+[[tool.prek.repos]]
+repo = "local"
+
+[[tool.prek.repos.hooks]]
+id = "cargo-fmt"
+name = "cargo fmt"
+entry = "cargo fmt --all --"
+language = "system"
+types = ["rust"]
+
+[[tool.prek.repos.hooks]]
+id = "cargo-clippy"
+name = "cargo clippy"
+entry = "cargo clippy --all-targets -- -D warnings"
+language = "system"
+types = ["rust"]
+pass_filenames = false
+
+[[tool.prek.repos]]
+repo = "builtin"
+hooks = [
+  { id = "check-case-conflict" },
+  { id = "check-symlinks" },
+  { id = "check-yaml" },
+  { id = "check-toml" },
+  { id = "destroyed-symlinks" },
+  { id = "end-of-file-fixer" },
+  { id = "mixed-line-ending" },
+  { id = "trailing-whitespace" },
+]
+
+[[tool.prek.repos]]
+repo = "https://github.com/codespell-project/codespell"
+rev = "v2.4.3"
+hooks = [
+  { id = "codespell", stages = ["pre-commit", "commit-msg"], args = ["--check-filenames"] },
+]
+
+[[tool.prek.repos]]
+repo = "https://github.com/crate-ci/typos"
+rev = "v1.53.0"
+hooks = [
+  { id = "typos" },
+]

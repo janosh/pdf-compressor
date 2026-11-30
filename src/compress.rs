@@ -1,41 +1,27 @@
 //! Input discovery, output placement and size bookkeeping around `Client::compress`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::api::{Client, CompressionLevel, MAX_FILES_PER_TASK};
-use crate::error::{Error, Result, io_err};
+use crate::{Result, io_err};
 
 /// Suffix appended to compressed file names unless `--suffix` overrides it.
 pub const DEFAULT_SUFFIX: &str = "-compressed";
 
-/// Where compressed PDFs go.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Output {
-    /// Replace originals, moving them to the system trash first.
-    InPlace,
-    /// Write `{stem}{suffix}.pdf` into `dir`, or next to each original if `dir` is `None`.
-    Copy {
-        dir: Option<PathBuf>,
-        suffix: String,
-    },
-}
+// macOS reports refused trash access with a generic error, so say what usually fixes it.
+const TRASH_HINT: &str = if cfg!(target_os = "macos") {
+    " (if access was denied: grant your terminal Full Disk Access in System Settings > Privacy \
+     & Security, then quit it with Cmd+Q and reopen it, or retry once iCloud finishes syncing \
+     the file)"
+} else {
+    ""
+};
 
-#[derive(Clone, Debug)]
-pub struct Options {
-    pub level: CompressionLevel,
-    pub output: Output,
-    /// Keep a compressed file only if it's more than this many percent smaller.
-    pub min_size_reduction: u8,
-    /// Password for protected PDFs, shared by all inputs.
-    pub password: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
-    ReplacedOriginal,
-    SavedAs(PathBuf),
+    /// Written to this path. Equal to the input path when the original was replaced (and
+    /// moved to the trash).
+    Saved(PathBuf),
     /// Compression didn't beat `min_size_reduction`, nothing was written.
     KeptOriginal,
     /// Writing the compressed file failed. The original is untouched unless the message
@@ -44,7 +30,6 @@ pub enum Action {
     Failed(String),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileStats {
     pub path: PathBuf,
     pub original_size: u64,
@@ -66,12 +51,10 @@ impl FileStats {
 
 /// Expand `paths` into a sorted list of PDFs, deduplicated by canonical path. Directories
 /// are searched recursively for `*.pdf`, skipping hidden entries (e.g. macOS `._*` resource
-/// forks, `.git`) and symlinked directories.
-/// Explicitly passed non-PDF files are returned separately. Missing paths are an error.
-pub fn collect_pdfs(paths: &[PathBuf]) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
-    let mut seen = HashSet::new();
-    let mut pdfs = Vec::new();
-    let mut others = Vec::new();
+/// forks, `.git`) and symlinked directories. Missing paths and explicitly passed non-PDF
+/// files are an error.
+pub fn collect_pdfs(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let (mut seen, mut pdfs, mut others) = (HashSet::new(), Vec::new(), BTreeSet::new());
     let mut add = |path: PathBuf| -> Result<()> {
         if seen.insert(path.canonicalize().map_err(io_err(&path))?) {
             pdfs.push(path);
@@ -80,19 +63,22 @@ pub fn collect_pdfs(paths: &[PathBuf]) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     };
     for path in paths {
         if !path.exists() {
-            return Err(Error::Input(format!("{} does not exist", path.display())));
+            return Err(format!("{} does not exist", path.display()));
         }
         if path.is_dir() {
             walk_pdfs(path, &mut add)?;
         } else if is_pdf(path) {
             add(path.clone())?;
-        } else if !others.contains(path) {
-            others.push(path.clone());
+        } else {
+            others.insert(path.display().to_string());
         }
     }
+    if !others.is_empty() {
+        let (n_others, list) = (others.len(), Vec::from_iter(others).join(", "));
+        return Err(format!("{n_others} input files aren't PDFs: {list}"));
+    }
     pdfs.sort();
-    others.sort();
-    Ok((pdfs, others))
+    Ok(pdfs)
 }
 
 fn is_pdf(path: &Path) -> bool {
@@ -117,52 +103,43 @@ fn walk_pdfs(dir: &Path, add: &mut impl FnMut(PathBuf) -> Result<()>) -> Result<
     Ok(())
 }
 
-/// Where each PDF's compressed version would be written. Creates the output dir if needed.
-/// Errors (before any API request) if an output would overwrite any input, two outputs
-/// collide, or the suffix is a path.
-pub fn output_paths(pdfs: &[PathBuf], output: &Output) -> Result<Vec<PathBuf>> {
-    let Output::Copy { dir, suffix } = output else {
-        return Ok(pdfs.to_vec());
-    };
+/// Where each PDF's compressed copy goes: `{stem}{suffix}.pdf` in `dir`, or next to each
+/// original if `dir` is `None`. Creates `dir` if needed. Errors (before any API request) if an
+/// output would overwrite any input, two outputs collide, or the suffix is a path.
+pub fn output_paths(pdfs: &[PathBuf], dir: Option<&Path>, suffix: &str) -> Result<Vec<PathBuf>> {
     if suffix.chars().any(std::path::is_separator) {
-        return Err(Error::Input(format!(
+        return Err(format!(
             "suffix must not contain path separators, got {suffix:?}, use --outdir instead"
-        )));
+        ));
     }
     // create first so `normalize` can canonicalize paths like `new/../d` reliably
     if let Some(dir) = dir {
         fs::create_dir_all(dir).map_err(io_err(dir))?;
     }
-    let inputs: HashSet<PathBuf> = pdfs
-        .iter()
-        .map(|pdf| normalize(pdf))
-        .collect::<Result<_>>()?;
+    let inputs = pdfs.iter().map(|pdf| normalize(pdf));
+    let inputs: HashSet<_> = inputs.collect::<Result<_>>()?;
     let mut dests = HashSet::new();
-    pdfs.iter()
-        .map(|pdf| {
-            let parent = pdf.parent().unwrap_or(Path::new(""));
-            let dest = dir
-                .as_deref()
-                .unwrap_or(parent)
-                .join(suffixed_name(pdf, suffix));
-            let key = normalize(&dest)?;
-            if inputs.contains(&key) {
-                return Err(Error::Input(format!(
-                    "output {} would overwrite an input PDF: change --suffix or --outdir, or \
-                     compress in place",
-                    dest.display()
-                )));
-            }
-            if !dests.insert(key) {
-                return Err(Error::Input(format!(
-                    "multiple inputs would be written to {}: compress them separately or \
-                     without --outdir",
-                    dest.display()
-                )));
-            }
-            Ok(dest)
-        })
-        .collect()
+    let dest_path = |pdf: &PathBuf| -> Result<PathBuf> {
+        let parent = dir.or(pdf.parent()).unwrap_or(Path::new(""));
+        let dest = parent.join(suffixed_name(pdf, suffix));
+        let key = normalize(&dest)?;
+        if inputs.contains(&key) {
+            return Err(format!(
+                "output {} would overwrite an input PDF: change --suffix or --outdir, or \
+                 compress in place",
+                dest.display()
+            ));
+        }
+        if !dests.insert(key) {
+            return Err(format!(
+                "multiple inputs would be written to {}: compress them separately or \
+                 without --outdir",
+                dest.display()
+            ));
+        }
+        Ok(dest)
+    };
+    pdfs.iter().map(dest_path).collect()
 }
 
 // File name for the compressed version of `pdf`: `{stem}{suffix}.{ext}`.
@@ -175,70 +152,36 @@ fn suffixed_name(pdf: &Path, suffix: &str) -> String {
 // Comparison key for a file that may not exist yet: canonical parent + file name, case-folded
 // where the default file systems are case-insensitive (macOS, Windows).
 fn normalize(path: &Path) -> Result<PathBuf> {
-    let parent = path
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let key = parent
-        .canonicalize()
-        .map_err(io_err(parent))?
-        .join(path.file_name().unwrap_or_default());
+    let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty());
+    let parent = parent.unwrap_or(Path::new("."));
+    let key = parent.canonicalize().map_err(io_err(parent))?;
+    let key = key.join(path.file_name().unwrap_or_default());
     if cfg!(any(target_os = "macos", windows)) {
-        return Ok(PathBuf::from(key.to_string_lossy().to_lowercase()));
+        return Ok(key.to_string_lossy().to_lowercase().into());
     }
     Ok(key)
 }
 
-/// Compress `pdfs` and write results per `opts.output`. Validates outputs before using any
-/// API quota. Returns one `FileStats` per input, in input order. Failing to write one
-/// output doesn't stop the others: it's recorded as `Action::Failed`.
-/// Runs one iLovePDF task per `MAX_FILES_PER_TASK` files and writes each task's results
-/// before starting the next. If a later task fails (e.g. out of credits), returns the stats
-/// of the files already done together with that error; a failing first task is just an error.
-pub fn compress_files(
-    client: &Client,
-    pdfs: &[PathBuf],
-    opts: &Options,
-) -> Result<(Vec<FileStats>, Option<Error>)> {
-    let dests = output_paths(pdfs, &opts.output)?;
-    let original_sizes = pdfs
-        .iter()
-        .map(|pdf| Ok(fs::metadata(pdf).map_err(io_err(pdf))?.len()))
-        .collect::<Result<Vec<_>>>()?;
-
-    let in_place = opts.output == Output::InPlace;
-    let mut stats = Vec::with_capacity(pdfs.len());
-    for ((batch, dests), sizes) in pdfs
-        .chunks(MAX_FILES_PER_TASK)
-        .zip(dests.chunks(MAX_FILES_PER_TASK))
-        .zip(original_sizes.chunks(MAX_FILES_PER_TASK))
-    {
-        let compressed = match client.compress(batch, opts.level, opts.password.as_deref()) {
-            Ok(compressed) => compressed,
-            Err(err) if stats.is_empty() => return Err(err),
-            // earlier batches already spent quota and may have replaced originals: keep them
-            Err(err) => return Ok((stats, Some(err))),
+/// Write `bytes`, the compressed version of `pdf`, to `dest` if it's more than `min_pct`
+/// percent smaller. `dest == pdf` replaces the original, which is moved to the trash.
+/// A failed write is recorded as `Action::Failed`, not returned, so other files go on.
+pub fn save(pdf: &Path, dest: &Path, bytes: &[u8], original_size: u64, min_pct: u8) -> FileStats {
+    let path = pdf.to_path_buf();
+    let compressed_size = bytes.len() as u64;
+    let action = Action::KeptOriginal;
+    let mut stat = FileStats {
+        path,
+        original_size,
+        compressed_size,
+        action,
+    };
+    if worth_keeping(&stat, min_pct) {
+        stat.action = match place(pdf, dest, bytes, move_to_trash) {
+            Ok(()) => Action::Saved(dest.to_path_buf()),
+            Err(err) => Action::Failed(err),
         };
-        for (((pdf, dest), &original_size), bytes) in
-            batch.iter().zip(dests).zip(sizes).zip(compressed)
-        {
-            let mut stat = FileStats {
-                path: pdf.clone(),
-                original_size,
-                compressed_size: bytes.len() as u64,
-                action: Action::KeptOriginal,
-            };
-            if worth_keeping(&stat, opts.min_size_reduction) {
-                stat.action = match place(pdf, dest, &bytes, in_place, move_to_trash) {
-                    Ok(()) if in_place => Action::ReplacedOriginal,
-                    Ok(()) => Action::SavedAs(dest.clone()),
-                    Err(err) => Action::Failed(err.to_string()),
-                };
-            }
-            stats.push(stat);
-        }
     }
-    Ok((stats, None))
+    stat
 }
 
 // Strictly more than `min_pct` percent smaller, in exact integer arithmetic.
@@ -249,15 +192,15 @@ fn worth_keeping(stats: &FileStats, min_pct: u8) -> bool {
 
 // Write `bytes` to `dest` atomically: a temp file in the same dir, renamed over `dest`.
 // So a failed write never truncates an existing file.
-// With `in_place`, `trash` removes the original first (injected so tests needn't touch the
+// If `dest` is `pdf`, `trash` removes the original first (injected so tests needn't touch the
 // real system trash).
 fn place(
     pdf: &Path,
     dest: &Path,
     bytes: &[u8],
-    in_place: bool,
     trash: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<()> {
+    let in_place = pdf == dest;
     let name = dest.file_name().unwrap_or_default().to_string_lossy();
     let tmp = dest.with_file_name(format!(".{name}.tmp"));
     let staged = fs::write(&tmp, bytes).map_err(io_err(&tmp)).and_then(|()| {
@@ -265,7 +208,7 @@ fn place(
             // keep the original's permissions, e.g. a private 0600 document
             let perms = fs::metadata(pdf).map_err(io_err(pdf))?.permissions();
             fs::set_permissions(&tmp, perms).map_err(io_err(&tmp))?;
-            trash(pdf).map_err(|err| keep_beside_original(&tmp, pdf, err))?;
+            trash(pdf).map_err(|err| keep_beside_original(&tmp, pdf, &err))?;
         }
         Ok(())
     });
@@ -275,10 +218,10 @@ fn place(
     fs::rename(&tmp, dest).map_err(|err| {
         if in_place {
             // don't delete the only remaining copy of the compressed PDF
-            return Error::Input(format!(
-                "original moved to the trash, but moving compressed PDF {} into place failed: {err}",
-                tmp.display()
-            ));
+            let tmp = tmp.display();
+            return format!(
+                "original moved to the trash, but moving compressed PDF {tmp} into place failed: {err}"
+            );
         }
         let _ = fs::remove_file(&tmp);
         io_err(dest)(err)
@@ -289,19 +232,17 @@ fn place(
 // result (and the API quota spent on it), save it next to the original under the name a run
 // without --inplace would use. The file still counts as failed. A hard link never replaces an
 // existing file (unlike rename); the caller then deletes `tmp` either way.
-fn keep_beside_original(tmp: &Path, pdf: &Path, trash_err: Error) -> Error {
-    let kept = pdf.with_file_name(suffixed_name(pdf, DEFAULT_SUFFIX));
-    let kept_str = kept.display();
-    let outcome = match fs::hard_link(tmp, &kept) {
-        Ok(()) => {
-            format!("compressed PDF saved as {kept_str}, replace the original with it by hand")
-        }
+fn keep_beside_original(tmp: &Path, pdf: &Path, trash_err: &str) -> String {
+    let kept_path = pdf.with_file_name(suffixed_name(pdf, DEFAULT_SUFFIX));
+    let kept = kept_path.display();
+    let outcome = match fs::hard_link(tmp, &kept_path) {
+        Ok(()) => format!("saved as {kept}, replace the original with it by hand"),
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            format!("compressed PDF discarded, {kept_str} already exists")
+            format!("discarded, {kept} already exists")
         }
-        Err(err) => format!("compressed PDF discarded, saving it as {kept_str} failed: {err}"),
+        Err(err) => format!("discarded, saving it as {kept} failed: {err}"),
     };
-    Error::Input(format!("{outcome}. {trash_err}"))
+    format!("compressed PDF {outcome}. {trash_err}")
 }
 
 /// Move a file to the system trash (macOS Trash, Windows Recycle Bin, freedesktop trash).
@@ -311,68 +252,48 @@ fn move_to_trash(path: &Path) -> Result<()> {
     // NSFileManager instead of the default Finder scripting: no permission prompt or sound,
     // which suits a CLI (but Finder may not offer "Put Back")
     #[cfg(target_os = "macos")]
-    trash::macos::TrashContextExtMacos::set_delete_method(
-        &mut trash,
-        trash::macos::DeleteMethod::NsFileManager,
-    );
-    // macOS reports refused access with a generic error, so say what usually fixes it
-    let hint = if cfg!(target_os = "macos") {
-        " (if access was denied: grant your terminal Full Disk Access in System Settings > \
-         Privacy & Security, then quit it with Cmd+Q and reopen it, or retry once iCloud \
-         finishes syncing the file)"
-    } else {
-        ""
-    };
-    trash.delete(path).map_err(|err| {
-        Error::Input(format!(
-            "moving {} to the trash failed: {err}{hint}",
-            path.display()
-        ))
-    })
+    {
+        use trash::macos::{DeleteMethod, TrashContextExtMacos};
+        trash.set_delete_method(DeleteMethod::NsFileManager);
+    }
+    let shown = path.display();
+    let msg = |err| format!("moving {shown} to the trash failed: {err}{TRASH_HINT}");
+    trash.delete(path).map_err(msg)
 }
 
 /// Check `path` is a `.csv` file in an existing dir. Call before compressing so a typo
 /// doesn't fail after the API work is done.
 pub fn check_stats_path(path: &Path) -> Result<()> {
-    let ext = path.extension().unwrap_or_default();
+    let (ext, dir) = (path.extension().unwrap_or_default(), path.parent());
     if !ext.eq_ignore_ascii_case("csv") {
-        return Err(Error::Input(format!(
-            "stats path must end in .csv, got {}",
-            path.display()
-        )));
+        let shown = path.display();
+        return Err(format!("stats path must end in .csv, got {shown}"));
     }
-    match path.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() && !dir.is_dir() => Err(Error::Input(format!(
-            "stats dir {} does not exist",
-            dir.display()
-        ))),
+    match dir {
+        Some(dir) if !dir.as_os_str().is_empty() && !dir.is_dir() => {
+            Err(format!("stats dir {} does not exist", dir.display()))
+        }
         _ => Ok(()),
     }
 }
 
 /// Write per-file stats as CSV.
 pub fn write_stats(stats: &[FileStats], path: &Path) -> Result<()> {
-    check_stats_path(path)?;
-    let quote = |field: &str| format!("\"{}\"", field.replace('"', "\"\""));
+    let quote = |field: String| format!("\"{}\"", field.replace('"', "\"\""));
     let mut csv = String::from(
         "file,original size (B),compressed size (B),size reduction (B),size reduction (%),action\n",
     );
     for stat in stats {
         let action = match &stat.action {
-            Action::ReplacedOriginal => "replaced original".to_owned(),
-            Action::SavedAs(dest) => format!("saved as {}", dest.display()),
+            Action::Saved(dest) if dest == &stat.path => "replaced original".to_owned(),
+            Action::Saved(dest) => format!("saved as {}", dest.display()),
             Action::KeptOriginal => "kept original".to_owned(),
             Action::Failed(err) => format!("failed: {err}"),
         };
-        csv += &format!(
-            "{},{},{},{},{:.4},{}\n",
-            quote(&stat.path.display().to_string()),
-            stat.original_size,
-            stat.compressed_size,
-            stat.reduction(),
-            stat.reduction_ratio() * 100.0,
-            quote(&action)
-        );
+        let (file, action) = (quote(stat.path.display().to_string()), quote(action));
+        let (orig, comp, red) = (stat.original_size, stat.compressed_size, stat.reduction());
+        let pct = stat.reduction_ratio() * 100.0;
+        csv += &format!("{file},{orig},{comp},{red},{pct:.4},{action}\n");
     }
     fs::write(path, csv).map_err(io_err(path))
 }
@@ -429,12 +350,9 @@ mod tests {
 
             let trash = |path: &Path| match trash_ok {
                 true => fs::remove_file(path).map_err(io_err(path)),
-                false => Err(Error::Input("trash refused".to_owned())),
+                false => Err("trash refused".to_owned()),
             };
-            let err = place(&pdf, &pdf, b"small", true, trash)
-                .err()
-                .map(|err| err.to_string())
-                .unwrap_or_default();
+            let err = place(&pdf, &pdf, b"small", trash).err().unwrap_or_default();
             assert_eq!(err.is_empty(), trash_ok, "{err}");
             assert!(trash_ok || err.ends_with(". trash refused"), "{err}");
             assert!(err.contains(err_part), "{err}");

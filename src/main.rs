@@ -3,21 +3,25 @@
 mod api;
 mod compress;
 mod config;
-mod error;
 
 use std::fmt::Display;
+use std::fs;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{ArgAction, Parser};
 
-use crate::api::{Client, CompressionLevel, DEFAULT_API_URL};
-use crate::compress::{Action, FileStats, Options, Output};
-use crate::error::{Error, Result};
+use crate::api::{Client, CompressionLevel, MAX_FILES_PER_TASK};
+use crate::compress::{Action, FileStats};
 
-/// Environment variable overriding the iLovePDF API base URL.
-const API_URL_ENV: &str = "ILOVEPDF_API_URL";
+/// Errors are only ever shown to the user, so a message is all they carry.
+type Result<T> = std::result::Result<T, String>;
+
+/// Prefix an io::Error with the offending path.
+fn io_err(path: impl AsRef<std::path::Path>) -> impl FnOnce(std::io::Error) -> String {
+    move |err| format!("{}: {err}", path.as_ref().display())
+}
 
 /// Batch compress PDFs on the command line. Powered by iLovePDF.com.
 #[derive(Parser)]
@@ -89,16 +93,6 @@ pub(crate) fn status(msg: impl Display) {
     }
 }
 
-fn client() -> Result<Client> {
-    let api_url = std::env::var(API_URL_ENV)
-        .ok()
-        .filter(|url| !url.trim().is_empty());
-    Client::new(
-        &config::api_key()?,
-        api_url.as_deref().unwrap_or(DEFAULT_API_URL),
-    )
-}
-
 // Returns whether every file was handled successfully.
 fn run(cli: Cli) -> Result<bool> {
     if let Some(key) = &cli.set_api_key {
@@ -107,120 +101,100 @@ fn run(cli: Cli) -> Result<bool> {
         return Ok(true);
     }
     if cli.report_quota {
-        let files = client()?.remaining_files()?;
+        let files = Client::new(&config::api_key()?)?.remaining_files()?;
         println!("Remaining files in this billing cycle: {files}");
         return Ok(true);
     }
 
-    let (pdfs, not_pdfs) = compress::collect_pdfs(&cli.paths)?;
-    if !not_pdfs.is_empty() {
-        let list: Vec<_> = not_pdfs
-            .iter()
-            .map(|path| path.display().to_string())
-            .collect();
-        let msg = format!(
-            "{} input files aren't PDFs: {}",
-            list.len(),
-            list.join(", ")
-        );
-        return Err(Error::Input(msg));
-    }
+    let pdfs = compress::collect_pdfs(&cli.paths)?;
     if pdfs.is_empty() {
         return Ok(true);
     }
-
-    let opts = Options {
-        level: cli.compression_level,
-        min_size_reduction: cli
-            .min_size_reduction
-            .unwrap_or(if cli.inplace { 10 } else { 0 }),
-        output: if cli.inplace {
-            Output::InPlace
-        } else {
-            Output::Copy {
-                dir: cli.outdir,
-                suffix: cli.suffix,
-            }
-        },
-        password: cli.password,
-    };
     // fail on bad inputs before any network request
-    compress::output_paths(&pdfs, &opts.output)?;
+    let dests = match cli.inplace {
+        true => pdfs.clone(),
+        false => compress::output_paths(&pdfs, cli.outdir.as_deref(), &cli.suffix)?,
+    };
     if let Some(path) = &cli.write_stats_path {
         compress::check_stats_path(path)?;
     }
+    let size = |pdf: &PathBuf| Ok(fs::metadata(pdf).map_err(io_err(pdf))?.len());
+    let sizes = pdfs.iter().map(size).collect::<Result<Vec<_>>>()?;
+    let default_min_pct = if cli.inplace { 10 } else { 0 };
+    let min_pct = cli.min_size_reduction.unwrap_or(default_min_pct);
+    let (level, password) = (cli.compression_level, cli.password.as_deref());
+    let client = Client::new(&config::api_key()?)?;
 
-    let (stats, stopped) = compress::compress_files(&client()?, &pdfs, &opts)?;
-    status("");
-    for (idx, stat) in stats.iter().enumerate() {
-        let counter = match pdfs.len() {
-            1 => String::new(),
-            n_files => format!("[{}/{n_files}] ", idx + 1),
+    // One iLovePDF task per MAX_FILES_PER_TASK files, each written before the next starts, so
+    // a later failing task (e.g. out of credits) keeps the files earlier ones paid for.
+    let (mut stats, mut stopped) = (Vec::with_capacity(pdfs.len()), None);
+    for (idx, batch) in pdfs.chunks(MAX_FILES_PER_TASK).enumerate() {
+        let compressed = match client.compress(batch, level, password) {
+            Ok(compressed) => compressed,
+            Err(err) if idx == 0 => return Err(err),
+            Err(err) => {
+                stopped = Some(err);
+                break;
+            }
         };
-        let line = report_line(stat, opts.min_size_reduction);
-        if matches!(stat.action, Action::Failed(_)) {
-            eprintln!("{counter}{line}");
-        } else {
-            println!("{counter}{line}");
+        status("");
+        for (pdf, bytes) in batch.iter().zip(compressed) {
+            let file_idx = stats.len();
+            let stat = compress::save(pdf, &dests[file_idx], &bytes, sizes[file_idx], min_pct);
+            let counter = match pdfs.len() {
+                1 => String::new(),
+                n_files => format!("[{}/{n_files}] ", file_idx + 1),
+            };
+            let line = report_line(&stat, min_pct);
+            match stat.action {
+                Action::Failed(_) => eprintln!("{counter}{line}"),
+                _ => println!("{counter}{line}"),
+            }
+            stats.push(stat);
         }
     }
+
     let saved: Vec<_> = stats
         .iter()
-        .filter(|stat| matches!(stat.action, Action::ReplacedOriginal | Action::SavedAs(_)))
+        .filter(|stat| matches!(stat.action, Action::Saved(_)))
         .collect();
-    let total_orig: u64 = saved.iter().map(|stat| stat.original_size).sum();
-    let total_comp: u64 = saved.iter().map(|stat| stat.compressed_size).sum();
     if saved.len() > 1 {
-        println!(
-            "Saved {} in total across {} files: {} -> {}",
-            human_size(total_orig - total_comp),
-            saved.len(),
-            human_size(total_orig),
-            human_size(total_comp)
-        );
+        let total_orig: u64 = saved.iter().map(|stat| stat.original_size).sum();
+        let total_comp: u64 = saved.iter().map(|stat| stat.compressed_size).sum();
+        let (orig, comp) = (human_size(total_orig), human_size(total_comp));
+        let (diff, n_saved) = (human_size(total_orig - total_comp), saved.len());
+        println!("Saved {diff} in total across {n_saved} files: {orig} -> {comp}");
     }
-
     if let Some(path) = &cli.write_stats_path {
         compress::write_stats(&stats, path)?;
     }
     if let Some(err) = stopped {
-        eprintln!(
-            "stopped after {} of {} PDFs, the rest were left untouched",
-            stats.len(),
-            pdfs.len()
-        );
+        let (n_done, n_pdfs) = (stats.len(), pdfs.len());
+        eprintln!("stopped after {n_done} of {n_pdfs} PDFs, the rest were left untouched");
         return Err(err);
     }
-    Ok(!stats
-        .iter()
-        .any(|stat| matches!(stat.action, Action::Failed(_))))
+    let failed = |stat: &FileStats| matches!(stat.action, Action::Failed(_));
+    Ok(!stats.iter().any(failed))
 }
 
 fn report_line(stat: &FileStats, min_pct: u8) -> String {
-    let sizes = format!(
-        "'{}': {} -> {}",
-        stat.path.display(),
+    let (orig, comp) = (
         human_size(stat.original_size),
-        human_size(stat.compressed_size)
+        human_size(stat.compressed_size),
     );
+    let sizes = format!("'{}': {orig} -> {comp}", stat.path.display());
     let pct = stat.reduction_ratio() * 100.0;
     let saved = human_size(stat.reduction().unsigned_abs());
+    let smaller = format!("{sizes}, {saved} = {pct:.0}% smaller.");
     match &stat.action {
-        Action::KeptOriginal if stat.reduction() <= 0 => {
-            format!("{sizes}, not smaller, kept original.")
-        }
+        Action::KeptOriginal if pct <= 0.0 => format!("{sizes}, not smaller, kept original."),
         Action::KeptOriginal => {
             format!("{sizes}, only {pct:.1}% smaller (needs more than {min_pct}%), kept original.")
         }
-        Action::SavedAs(dest) => {
-            format!(
-                "{sizes}, {saved} = {pct:.0}% smaller. Saved as {}.",
-                dest.display()
-            )
+        Action::Saved(dest) if dest == &stat.path => {
+            format!("{smaller} Original moved to the trash.")
         }
-        Action::ReplacedOriginal => {
-            format!("{sizes}, {saved} = {pct:.0}% smaller. Original moved to the trash.")
-        }
+        Action::Saved(dest) => format!("{smaller} Saved as {}.", dest.display()),
         Action::Failed(err) => format!("{sizes}, failed: {err}"),
     }
 }

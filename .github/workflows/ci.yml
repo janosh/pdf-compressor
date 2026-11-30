@@ -59,7 +59,7 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      - uses: j178/prek-action@v3.1.0 # v3 publishes no moving major tags
+      - uses: j178/prek-action@v3.1.2 # v3 publishes no moving major tags
 
   link-check:
     runs-on: ubuntu-latest
@@ -68,7 +68,7 @@ jobs:
 
       - uses: lycheeverse/lychee-action@v2
         with:
-          # api.ilovepdf.com is an API base URL (DEFAULT_API_URL), not a page: its root is a 404
+          # api.ilovepdf.com is the default API base URL, not a page: its root is a 404
           args: --accept 100..=103,200..=299,403,429,500 --exclude "^https://api\.ilovepdf\.com/?$" -- ./**/*.{md,rs,toml,yml,yaml}
 
   # catch packaging breakage on PRs instead of at release time

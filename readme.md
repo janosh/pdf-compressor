@@ -31,6 +31,8 @@ pdf-compressor **/*.pdf            # writes foo-compressed.pdf next to each foo.
 pdf-compressor docs/ -o out/ -s "" # all PDFs under docs/ into out/ with original names
 pdf-compressor -i report.pdf       # replace original (moved to the system trash)
 pdf-compressor --images 150dpi scan.pdf # much smaller if the PDF contains large images
+pdf-compressor --max-size 5MB form.pdf  # best quality that fits an upload limit
+pdf-compressor -n report.pdf       # only show what takes up space and what could be saved
 ```
 
 All inputs are validated (output paths, stats file type, file existence) before anything is compressed. A file that can't be compressed is reported and left untouched while the others go on. That includes damaged PDFs and digitally signed ones, whose signature would become invalid. If `-i` can't move the result into place, the original is in the trash.
@@ -39,7 +41,9 @@ All inputs are validated (output paths, stats file type, file existence) before 
 
 | Flags                            | Default              | Description                                                                                                                                                                        |
 | -------------------------------- | -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--images`                       | `keep`               | What may happen to embedded images. One of `keep` (lossless), `200dpi` (close to the original even when zoomed in) or `150dpi` (smallest files).                                   |
+| `--images`                       | `keep`               | What may happen to embedded images, from best to smallest: `keep` (lossless), `200dpi` (close to the original even when zoomed in), `150dpi`, `100dpi` (slightly blurry) or `75dpi`.|
+| `--max-size`                     |                      | Use the best `--images` setting that gets each PDF to this size, e.g. `5MB` (5 million bytes) or `800KB`. PDFs that can't get there count as failed. Conflicts with `--images`.    |
+| `-n/--dry-run`                   | off                  | Save nothing. Shows how much smaller PDFs would get, what takes up space in them and why images were left alone.                                                                   |
 | `--strip-tags`                   | off                  | Remove the tags screen readers use to navigate PDFs. Can save a lot of space in text-only PDFs but makes them less accessible.                                                     |
 | `-i/--inplace`                   | off                  | Replace originals with compressed PDFs. Originals go to the system trash (macOS Trash, Windows Recycle Bin, freedesktop trash on Linux). Conflicts with `--suffix` and `--outdir`. |
 | `-s/--suffix`                    | `-compressed`        | Appended to compressed file names. May be empty together with `--outdir`.                                                                                                          |
@@ -49,9 +53,22 @@ All inputs are validated (output paths, stats file type, file existence) before 
 | `--write-stats-path`             |                      | Write per-file original vs compressed sizes and actions taken to a `.csv` file.                                                                                                    |
 | `-v/--version`                   |                      | Print the version.                                                                                                                                                                 |
 
+## prek hook
+
+Keeps PDFs in a git repo small by compressing them when they're committed. Add this to your `prek.toml` and pick the latest release as `rev`:
+
+```toml
+[[repos]]
+repo = "https://github.com/janosh/pdf-compressor"
+rev = "v0.6.0"
+hooks = [{ id = "pdf-compressor" }]
+```
+
+It's lossless and replaces files only if they get more than 10% smaller. To also shrink images, use `hooks = [{ id = "pdf-compressor", args = ["--images", "150dpi"] }]`. Images are only recompressed once, so committing a PDF again doesn't lower its quality further. Signed or encrypted PDFs make the hook fail, list them under `exclude`.
+
 ## How it works
 
-Lossless compression repacks text, fonts, graphics and uncompressed data at the highest level, stores repeated content such as logos and fonts only once and drops data no page refers to. Black-and-white images such as faxes and scans are stored as JBIG2 where that's smaller, keeping every pixel. JBIG2's "similar letters" mode, which has made scanners swap digits, is never used.
+Lossless compression repacks text, fonts, graphics and uncompressed data at the highest level, stores repeated content such as logos and fonts only once and drops data no page refers to. JPEGs are repacked as progressive ones, other images as differences between neighboring pixels, as in PNG files. Both keep every pixel. Black-and-white images such as faxes and scans are stored as JBIG2 where that's smaller, keeping every pixel. JBIG2's "similar letters" mode, which has made scanners swap digits, is never used.
 
 With `--images`, images shown at a higher resolution than the target are scaled down, then saved as JPEG at the lowest quality that still looks like the scaled image. That's decided per image by comparing small patches in a perceptual color space at two zoom levels, checking for lost detail, shifted colors and noise in smooth areas. The worst patch counts, so one blurred label or washed-out line is enough to reject a quality level. A similar, more tolerant check keeps the resolution higher where scaling down to the target would blur fine text or lines. Black-and-white images are never scaled down.
 

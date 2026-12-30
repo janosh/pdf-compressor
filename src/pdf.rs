@@ -2,7 +2,7 @@
 //! streams, drops unreachable objects and stores the rest in object streams. Image
 //! recompression, the only lossy step, is opt-in and lives in `images`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 
 use flate2::Compression;
@@ -12,9 +12,10 @@ use lopdf::{Document, LoadOptions, Object, ObjectId, SaveOptions, Stream};
 use rayon::prelude::*;
 
 use crate::Result;
-use crate::images::{self, ImageMode};
-use crate::scans;
+use crate::images::{self, ImageMode, Skipped};
+use crate::{jpeg, png, scans};
 
+#[derive(Clone, Copy)]
 pub struct Options<'a> {
     pub images: ImageMode,
     /// Remove the accessibility structure screen readers use.
@@ -22,8 +23,24 @@ pub struct Options<'a> {
     pub password: Option<&'a str>,
 }
 
+pub struct Compressed {
+    pub bytes: Vec<u8>,
+    pub before: Usage,
+    pub after: Usage,
+    pub skipped: Skipped,
+}
+
+/// Bytes taken up by the main parts of a PDF.
+#[derive(Default)]
+pub struct Usage {
+    pub images: u64,
+    pub fonts: u64,
+    /// What pages draw: text, lines and shapes.
+    pub graphics: u64,
+}
+
 /// Compress a PDF held in memory. The result may be larger, the caller compares sizes.
-pub fn compress(pdf: &[u8], options: &Options) -> Result<Vec<u8>> {
+pub fn compress(pdf: &[u8], options: &Options) -> Result<Compressed> {
     // Lenient parsing skips objects it can't read, which would silently lose content
     let load = LoadOptions {
         password: options.password.map(str::to_owned),
@@ -45,33 +62,70 @@ pub fn compress(pdf: &[u8], options: &Options) -> Result<Vec<u8>> {
         return Err("digitally signed, compressing it would invalidate the signature".to_owned());
     }
 
+    let before = usage(&doc);
     if options.strip_tags {
         strip_tags(&mut doc);
     }
-    images::shrink(&mut doc, options.images);
+    doc.prune_objects();
     doc.objects.par_iter_mut().for_each(|(_, object)| {
         if let Object::Stream(stream) = object {
             repack(stream);
         }
     });
-    scans::shrink(&mut doc); // has to beat repacked data
+    // these have to beat repacked data
+    let skipped = images::shrink(&mut doc, options.images);
+    scans::shrink(&mut doc);
     merge_duplicate_streams(&mut doc);
-    doc.prune_objects();
+    doc.prune_objects(); // e.g. palettes of images that are now JPEGs
+    let after = usage(&doc);
     // stray entries would mix with those of the object table, which shares its dictionary
     doc.trailer.remove(b"Length");
     doc.trailer.remove(b"DecodeParms");
 
-    let mut out = Vec::new();
+    let mut bytes = Vec::new();
     let save = SaveOptions::builder()
         .use_object_streams(true)
         .use_xref_streams(true)
         .max_objects_per_stream(200)
         .compression_level(9)
         .build();
-    doc.save_with_options(&mut out, save)
+    doc.save_with_options(&mut bytes, save)
         .map_err(|err| format!("can't write PDF: {err}"))?;
-    deflate_object_table(&mut out);
-    Ok(out)
+    deflate_object_table(&mut bytes);
+    Ok(Compressed {
+        bytes,
+        before,
+        after,
+        skipped,
+    })
+}
+
+fn usage(doc: &Document) -> Usage {
+    let contents = doc.page_iter().flat_map(|page| doc.get_page_contents(page));
+    let contents: HashSet<_> = contents.collect();
+    let dicts = doc
+        .objects
+        .values()
+        .filter_map(|object| object.as_dict().ok());
+    let fonts: HashSet<_> = dicts
+        .flat_map(|dict| [&b"FontFile"[..], b"FontFile2", b"FontFile3"].map(|key| dict.get(key)))
+        .filter_map(|file| file.and_then(Object::as_reference).ok())
+        .collect();
+    let mut usage = Usage::default();
+    for (id, object) in &doc.objects {
+        let Object::Stream(stream) = object else {
+            continue;
+        };
+        let part = match stream.dict.get(b"Subtype").and_then(Object::as_name) {
+            Ok(b"Image") => &mut usage.images,
+            Ok(b"Form") => &mut usage.graphics,
+            _ if fonts.contains(id) => &mut usage.fonts,
+            _ if contents.contains(id) => &mut usage.graphics,
+            _ => continue,
+        };
+        *part += stream.content.len() as u64;
+    }
+    usage
 }
 
 // lopdf ends each file with an uncompressed table of 7 bytes per object, saying where it is.
@@ -174,23 +228,43 @@ fn repack(stream: &mut Stream) {
     if stream.dict.has_type(b"Metadata") {
         return;
     }
-    let packed = if stream.dict.has(b"Filter") {
-        // Any predictor in /DecodeParms stays, its rows compress better than plain ones
-        match stream.filters().as_deref() {
-            Ok([b"FlateDecode" | b"Fl"]) => inflate(&stream.content).map(|data| deflate(&data)),
-            _ => None,
+    let has_settings = stream.dict.has(b"DecodeParms");
+    let filters = stream.filters().unwrap_or_default();
+    let has_filter = stream.dict.has(b"Filter");
+    let data = match filters[..] {
+        [] if !has_filter => Some(stream.content.clone()),
+        [b"FlateDecode" | b"Fl"] => inflate(&stream.content),
+        [b"DCTDecode"] => {
+            if let Some(jpeg) = jpeg::repack(&stream.content) {
+                stream.set_content(jpeg);
+            }
+            return;
         }
-    } else {
-        Some(deflate(&stream.content))
+        [b"FlateDecode", b"DCTDecode"] if !has_settings => {
+            if let Some(jpeg) = inflate(&stream.content) {
+                let jpeg = jpeg::repack(&jpeg).unwrap_or(jpeg);
+                if jpeg.len() < stream.content.len() {
+                    stream.dict.set("Filter", "DCTDecode");
+                    stream.set_content(jpeg);
+                }
+            }
+            return;
+        }
+        _ => None,
     };
-    let Some(packed) = packed.filter(|packed| packed.len() < stream.content.len()) else {
-        return;
-    };
-    if !stream.dict.has(b"Filter") {
-        stream.dict.remove(b"DecodeParms");
-        stream.dict.set("Filter", "FlateDecode");
+    let Some(data) = data else { return };
+    // Any predictor in /DecodeParms stays, its rows compress better than plain ones
+    let packed = deflate(&data);
+    if packed.len() < stream.content.len() {
+        if !has_filter {
+            stream.dict.remove(b"DecodeParms");
+            stream.dict.set("Filter", "FlateDecode");
+        }
+        stream.set_content(packed);
     }
-    stream.set_content(packed);
+    if !has_filter || !has_settings {
+        png::shrink(stream, &data);
+    }
 }
 
 // Point all references to identical streams (repeated logos, fonts) at the first copy.
@@ -230,8 +304,11 @@ fn merge_duplicate_streams(doc: &mut Document) {
 
 #[cfg(test)]
 mod tests {
-    use lopdf::dictionary;
+    use std::fmt::Write as _;
+
+    use clap::ValueEnum;
     use lopdf::xref::XrefType;
+    use lopdf::{Dictionary, dictionary};
 
     use super::*;
 
@@ -293,7 +370,7 @@ mod tests {
     #[test]
     fn lossless_mode_keeps_pixels_and_drops_duplicates() {
         let pdf = tagged_pdf();
-        let small = compress(&pdf, &LOSSLESS).unwrap();
+        let small = compress(&pdf, &LOSSLESS).unwrap().bytes;
         assert!(
             small.len() < pdf.len() / 2,
             "{} -> {}",
@@ -337,7 +414,7 @@ mod tests {
                 },
             )
             .unwrap();
-            let doc = load(&small).unwrap();
+            let doc = load(&small.bytes).unwrap();
             let page = doc.get_dictionary(doc.get_pages()[&1]).unwrap();
             assert_eq!(page.has(b"StructParents"), !strip_tags);
             for key in ["StructTreeRoot", "MarkInfo"] {
@@ -450,7 +527,7 @@ mod tests {
         }
         let mut pdf = Vec::new();
         doc.save_to(&mut pdf).unwrap();
-        let doc = load(&compress(&pdf, &LOSSLESS).unwrap()).unwrap();
+        let doc = load(&compress(&pdf, &LOSSLESS).unwrap().bytes).unwrap();
         let mut streams = doc.objects.values().filter_map(|obj| obj.as_stream().ok());
         let scan = streams.find(|stream| is_scan(stream)).unwrap();
         assert_eq!(scan.filters().unwrap(), [b"FlateDecode"]);
@@ -470,7 +547,7 @@ mod tests {
         doc.reference_table.cross_reference_type = XrefType::CrossReferenceTable;
         let mut pdf = Vec::new();
         doc.save_to(&mut pdf).unwrap();
-        let small = compress(&pdf, &LOSSLESS).unwrap();
+        let small = compress(&pdf, &LOSSLESS).unwrap().bytes;
         // the objects take about 25 kB, an uncompressed table would add 21 kB
         assert!(small.len() < 30_000, "{}", small.len());
         // lopdf repairs a table that lacks its root or has two settings, other readers don't
@@ -486,5 +563,181 @@ mod tests {
             let note = after.get_object(note.as_reference().unwrap()).unwrap();
             assert_eq!(note.as_i64().unwrap(), idx as i64);
         }
+    }
+
+    // A page with every kind of image, uncompressed where possible so damage reaches everything.
+    fn varied_pdf() -> Vec<u8> {
+        let mut doc = Document::with_version("1.5");
+        let side = 80_usize;
+        let image = |space: Object, depth: i64, filter: Option<&str>, data: Vec<u8>| {
+            let mut dict = dictionary! {
+                "Type" => "XObject", "Subtype" => "Image", "Width" => side as i64,
+                "Height" => side as i64, "ColorSpace" => space, "BitsPerComponent" => depth,
+            };
+            if let Some(filter) = filter {
+                dict.set("Filter", filter);
+            }
+            Stream::new(dict, data)
+        };
+        let shades = |channels: usize| -> Vec<u8> {
+            let shade = |idx| {
+                let (x, y) = (idx / channels % side, idx / channels / side);
+                (x * x / 9 + y * 3 + idx % channels * 20) as u8
+            };
+            (0..side * side * channels).map(shade).collect()
+        };
+        let busy: Vec<_> = (0..side * side * 3)
+            .map(|idx| (idx * idx / 7) as u8)
+            .collect();
+        let mut jpeg = Vec::new();
+        let encoder = jpeg_encoder::Encoder::new(&mut jpeg, 80);
+        let px = side as u16;
+        encoder
+            .encode(&busy, px, px, jpeg_encoder::ColorType::Rgb)
+            .unwrap();
+        let rgb = Object::from("DeviceRGB");
+        let gray = Object::from("DeviceGray");
+        let palette = Object::string_literal(shades(3)[..768].to_vec());
+        let palette = vec!["Indexed".into(), rgb.clone(), 255.into(), palette];
+        let mask = doc.add_object(image(gray.clone(), 8, None, shades(1)));
+        let mut masked = image(rgb.clone(), 8, None, shades(3));
+        masked.dict.set("SMask", mask);
+        let mut fax = image(
+            gray.clone(),
+            1,
+            Some("CCITTFaxDecode"),
+            vec![0x26, 0xa1, 0x35, 9, 0],
+        );
+        fax.dict.set(
+            "DecodeParms",
+            dictionary! { "K" => -1, "Columns" => side as i64 },
+        );
+        let mut wrapped = ZlibEncoder::new(Vec::new(), Compression::none());
+        wrapped.write_all(&jpeg).unwrap();
+        let mut wrapped = image(rgb.clone(), 8, None, wrapped.finish().unwrap());
+        let filters = vec!["FlateDecode".into(), "DCTDecode".into()];
+        wrapped.dict.set("Filter", filters);
+        let images = [
+            masked,
+            fax,
+            image(rgb, 8, Some("DCTDecode"), jpeg),
+            wrapped,
+            image(palette.into(), 8, None, shades(1)),
+            image(gray, 1, None, shades(1)[..side * side / 8].to_vec()),
+        ];
+        let mut xobjects = Dictionary::new();
+        let mut content = String::from("q 20 0 0 20 0 0 cm");
+        for (idx, image) in images.into_iter().enumerate() {
+            xobjects.set(format!("I{idx}"), doc.add_object(image));
+            write!(content, " /I{idx} Do").unwrap();
+        }
+        let form = dictionary! {
+            "Subtype" => "Form", "Matrix" => vec![2.into(), 0.into(), 0.into(), 2.into(), 0.into(), 0.into()],
+            "Resources" => dictionary! { "XObject" => xobjects.clone() },
+        };
+        xobjects.set(
+            "F",
+            doc.add_object(Stream::new(form, content.clone().into_bytes())),
+        );
+        let content = doc.add_object(Stream::new(
+            dictionary! {},
+            (content + " /F Do Q").into_bytes(),
+        ));
+        let pages = doc.new_object_id();
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages, "Contents" => content,
+            "Resources" => dictionary! { "XObject" => xobjects },
+            "MediaBox" => vec![0.into(), 0.into(), 72.into(), 72.into()],
+        });
+        let kids = vec![page.into()];
+        doc.set_object(
+            pages,
+            dictionary! { "Type" => "Pages", "Count" => 1, "Kids" => kids },
+        );
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+        doc.trailer.set("Root", catalog);
+        let mut pdf = Vec::new();
+        doc.save_to(&mut pdf).unwrap();
+        pdf
+    }
+
+    #[test]
+    fn images_get_the_smallest_lossless_encoding() {
+        let small = compress(&varied_pdf(), &LOSSLESS).unwrap();
+        let doc = load(&small.bytes).unwrap();
+        let images = doc.objects.values().filter_map(|object| {
+            let image = object.as_stream().ok()?;
+            image.dict.has(b"Width").then_some(image)
+        });
+        let mut encodings: Vec<_> = images
+            .map(|image| {
+                let filters = image.filters().unwrap().concat();
+                let filters = String::from_utf8(filters).unwrap();
+                let is_progressive = image.content.windows(2).any(|part| part == [0xff, 0xc2]);
+                match filters.as_str() {
+                    "FlateDecode" if image.dict.has(b"DecodeParms") => "predicted".to_owned(),
+                    "DCTDecode" if is_progressive => "progressive".to_owned(),
+                    _ => filters,
+                }
+            })
+            .collect();
+        encodings.sort();
+        // both JPEGs were the same, one had another encoding on top
+        let expected = [
+            "CCITTFaxDecode",
+            "FlateDecode",
+            "predicted",
+            "predicted",
+            "predicted",
+            "progressive",
+        ];
+        assert_eq!(encodings, expected);
+    }
+
+    // Set FUZZ_RUNS to try more than a few, e.g. after changing how something is read.
+    #[test]
+    fn damaged_pdfs_never_crash() {
+        let runs = std::env::var("FUZZ_RUNS").map_or(400, |runs| runs.parse().unwrap());
+        let pdf = varied_pdf();
+        let (n_ok, n_refused): (Vec<_>, Vec<_>) = (0_u64..runs)
+            .into_par_iter()
+            .map(|run| {
+                let mut state = run.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+                let mut random = |below: usize| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    (state >> 20) as usize % below
+                };
+                let mut damaged = pdf.clone();
+                for _ in 0..=random(4) {
+                    let at = random(pdf.len());
+                    damaged[at] = match random(4) {
+                        0 => random(256) as u8,
+                        1 => b'0' + random(10) as u8,
+                        2 => damaged[at] ^ 1 << random(8),
+                        _ => damaged[random(pdf.len())],
+                    };
+                }
+                let images = ImageMode::value_variants()[random(5)];
+                let options = Options { images, ..LOSSLESS };
+                let Ok(result) = std::panic::catch_unwind(|| compress(&damaged, &options)) else {
+                    let file = std::env::temp_dir().join(format!("crash-{run}.pdf"));
+                    std::fs::write(&file, damaged).unwrap();
+                    panic!("run {run} with {images:?} crashed, see {}", file.display());
+                };
+                result.is_ok_and(|small| {
+                    let small = load(&small.bytes).unwrap_or_else(|err| panic!("run {run}: {err}"));
+                    assert_eq!(small.get_pages().len(), 1, "run {run}");
+                    true
+                })
+            })
+            .partition(|&is_ok| is_ok);
+        // both outcomes have to be common for this to test much
+        let [n_ok, n_refused] = [n_ok, n_refused].map(|runs| runs.len());
+        assert!(
+            n_ok * 10 > n_refused && n_refused * 50 > n_ok,
+            "{n_ok} ok, {n_refused} refused"
+        );
     }
 }

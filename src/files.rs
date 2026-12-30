@@ -1,10 +1,11 @@
-//! Input discovery, output placement and size bookkeeping around `Client::compress`.
+//! Input discovery, output placement and size bookkeeping around `pdf::compress`.
 
 use std::collections::{BTreeSet, HashSet};
+use std::fmt::Write;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::{Result, io_err};
+use crate::{Result, io_err, pdf};
 
 /// Suffix appended to compressed file names unless `--suffix` overrides it.
 pub const DEFAULT_SUFFIX: &str = "-compressed";
@@ -24,9 +25,9 @@ pub enum Action {
     Saved(PathBuf),
     /// Compression didn't beat `min_size_reduction`, nothing was written.
     KeptOriginal,
-    /// Writing the compressed file failed. The original is untouched unless the message
-    /// says it was moved to the trash (`--inplace`). If trashing the original failed, the
-    /// message says whether the compressed PDF was kept next to it.
+    /// Reading, compressing or writing the file failed. The original is untouched unless the
+    /// message says it was moved to the trash (`--inplace`). If trashing the original failed,
+    /// the message says whether the compressed PDF was kept next to it.
     Failed(String),
 }
 
@@ -38,7 +39,7 @@ pub struct FileStats {
 }
 
 impl FileStats {
-    /// Bytes saved (negative if iLovePDF made the file bigger).
+    /// Bytes saved (negative if compression made the file bigger).
     pub fn reduction(&self) -> i64 {
         self.original_size as i64 - self.compressed_size as i64
     }
@@ -104,8 +105,8 @@ fn walk_pdfs(dir: &Path, add: &mut impl FnMut(PathBuf) -> Result<()>) -> Result<
 }
 
 /// Where each PDF's compressed copy goes: `{stem}{suffix}.pdf` in `dir`, or next to each
-/// original if `dir` is `None`. Creates `dir` if needed. Errors (before any API request) if an
-/// output would overwrite any input, two outputs collide, or the suffix is a path.
+/// original if `dir` is `None`. Creates `dir` if needed. Errors if an output would overwrite
+/// any input, two outputs collide, or the suffix is a path.
 pub fn output_paths(pdfs: &[PathBuf], dir: Option<&Path>, suffix: &str) -> Result<Vec<PathBuf>> {
     if suffix.chars().any(std::path::is_separator) {
         return Err(format!(
@@ -162,24 +163,29 @@ fn normalize(path: &Path) -> Result<PathBuf> {
     Ok(key)
 }
 
-/// Write `bytes`, the compressed version of `pdf`, to `dest` if it's more than `min_pct`
-/// percent smaller. `dest == pdf` replaces the original, which is moved to the trash.
-/// A failed write is recorded as `Action::Failed`, not returned, so other files go on.
-pub fn save(pdf: &Path, dest: &Path, bytes: &[u8], original_size: u64, min_pct: u8) -> FileStats {
-    let path = pdf.to_path_buf();
-    let compressed_size = bytes.len() as u64;
-    let action = Action::KeptOriginal;
+/// Compress `pdf` into `dest` if that makes it more than `min_pct` percent smaller. `dest == pdf`
+/// replaces the original, which is moved to the trash. Failures are recorded as
+/// `Action::Failed`, not returned, so other files go on.
+pub fn compress(pdf: &Path, dest: &Path, options: &pdf::Options, min_pct: u8) -> FileStats {
     let mut stat = FileStats {
-        path,
-        original_size,
-        compressed_size,
-        action,
+        path: pdf.to_path_buf(),
+        original_size: 0,
+        compressed_size: 0,
+        action: Action::KeptOriginal,
     };
-    if worth_keeping(&stat, min_pct) {
-        stat.action = match place(pdf, dest, bytes, move_to_trash) {
-            Ok(()) => Action::Saved(dest.to_path_buf()),
-            Err(err) => Action::Failed(err),
-        };
+    let result = fs::read(pdf).map_err(io_err(pdf)).and_then(|original| {
+        stat.original_size = original.len() as u64;
+        stat.compressed_size = stat.original_size;
+        let bytes = pdf::compress(&original, options)?;
+        stat.compressed_size = bytes.len() as u64;
+        if worth_keeping(&stat, min_pct) {
+            place(pdf, dest, &bytes, move_to_trash)?;
+            stat.action = Action::Saved(dest.to_path_buf());
+        }
+        Ok(())
+    });
+    if let Err(err) = result {
+        stat.action = Action::Failed(err);
     }
     stat
 }
@@ -229,9 +235,9 @@ fn place(
 }
 
 // Trashing the original failed, so it stays where it is. Rather than discard the compressed
-// result (and the API quota spent on it), save it next to the original under the name a run
-// without --inplace would use. The file still counts as failed. A hard link never replaces an
-// existing file (unlike rename); the caller then deletes `tmp` either way.
+// result, save it next to the original under the name a run without --inplace would use. The
+// file still counts as failed. A hard link never replaces an existing file (unlike rename);
+// the caller then deletes `tmp` either way.
 fn keep_beside_original(tmp: &Path, pdf: &Path, trash_err: &str) -> String {
     let kept_path = pdf.with_file_name(suffixed_name(pdf, DEFAULT_SUFFIX));
     let kept = kept_path.display();
@@ -262,7 +268,7 @@ fn move_to_trash(path: &Path) -> Result<()> {
 }
 
 /// Check `path` is a `.csv` file in an existing dir. Call before compressing so a typo
-/// doesn't fail after the API work is done.
+/// doesn't fail after the work is done.
 pub fn check_stats_path(path: &Path) -> Result<()> {
     let (ext, dir) = (path.extension().unwrap_or_default(), path.parent());
     if !ext.eq_ignore_ascii_case("csv") {
@@ -293,7 +299,7 @@ pub fn write_stats(stats: &[FileStats], path: &Path) -> Result<()> {
         let (file, action) = (quote(stat.path.display().to_string()), quote(action));
         let (orig, comp, red) = (stat.original_size, stat.compressed_size, stat.reduction());
         let pct = stat.reduction_ratio() * 100.0;
-        csv += &format!("{file},{orig},{comp},{red},{pct:.4},{action}\n");
+        writeln!(csv, "{file},{orig},{comp},{red},{pct:.4},{action}").expect("writing to a String");
     }
     fs::write(path, csv).map_err(io_err(path))
 }
@@ -348,9 +354,12 @@ mod tests {
                 fs::write(&kept, text).unwrap();
             }
 
-            let trash = |path: &Path| match trash_ok {
-                true => fs::remove_file(path).map_err(io_err(path)),
-                false => Err("trash refused".to_owned()),
+            let trash = |path: &Path| {
+                if trash_ok {
+                    fs::remove_file(path).map_err(io_err(path))
+                } else {
+                    Err("trash refused".to_owned())
+                }
             };
             let err = place(&pdf, &pdf, b"small", trash).err().unwrap_or_default();
             assert_eq!(err.is_empty(), trash_ok, "{err}");

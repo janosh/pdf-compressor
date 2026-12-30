@@ -4,7 +4,8 @@ use std::fs;
 
 use common::{TempDir, assert_contains};
 use lopdf::{
-    Document, EncryptionState, EncryptionVersion, LoadOptions, Object, Permissions, dictionary,
+    Document, EncryptionState, EncryptionVersion, LoadOptions, Object, Permissions, Stream,
+    dictionary,
 };
 
 // dummy value for the --password flag, kept out of `password = "..."` shapes so secret
@@ -51,7 +52,7 @@ fn single_file_is_compressed_next_to_untouched_original() {
     assert!(size(&dest) < size(&pdf));
     assert_eq!(text(&dest), text(&pdf));
     assert!(
-        out.stdout.starts_with(&format!("'{pdf}': 13.0KB -> ")),
+        out.stdout.starts_with(&format!("'{pdf}': 13.3KB -> ")),
         "{}",
         out.stdout
     );
@@ -97,7 +98,7 @@ fn directories_are_searched_once_and_written_to_outdir() {
     }
     let sep = std::path::MAIN_SEPARATOR;
     assert_contains(&out.stdout, &format!("[2/2] '{indir}{sep}sub{sep}b.PDF': "));
-    assert_contains(&out.stdout, " in total across 2 files: 25.9KB -> ");
+    assert_contains(&out.stdout, " in total across 2 files: 26.5KB -> ");
 }
 
 #[test]
@@ -183,6 +184,114 @@ fn files_that_cannot_be_compressed_safely_are_refused() {
     );
 }
 
+// A page filled by a photo-like image of 1 million bytes.
+fn save_photo(path: &str) {
+    let mut doc = Document::with_version("1.5");
+    let mut noise = 1_u32;
+    let pixels = (0..1_000_000_u32).map(|idx| {
+        noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (idx % 1000 / 8 + idx / 8000 + (noise >> 28)) as u8
+    });
+    let image = dictionary! {
+        "Subtype" => "Image", "Width" => 1000, "Height" => 1000, "BitsPerComponent" => 8,
+        "ColorSpace" => "DeviceGray",
+    };
+    let image = doc.add_object(Stream::new(image, pixels.collect()));
+    let content = b"144 0 0 144 0 0 cm /Photo Do".to_vec();
+    let content = doc.add_object(Stream::new(dictionary! {}, content));
+    let pages = doc.new_object_id();
+    let page = doc.add_object(dictionary! {
+        "Type" => "Page", "Parent" => pages, "Contents" => content,
+        "MediaBox" => vec![0.into(), 0.into(), 144.into(), 144.into()],
+        "Resources" => dictionary! { "XObject" => dictionary! { "Photo" => image } },
+    });
+    let kids = vec![page.into()];
+    doc.set_object(
+        pages,
+        dictionary! { "Type" => "Pages", "Count" => 1, "Kids" => kids },
+    );
+    let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+    doc.trailer.set("Root", catalog);
+    doc.save(path).unwrap();
+}
+
+#[test]
+fn max_size_picks_the_best_quality_that_fits() {
+    let tmp = TempDir::new();
+    let (pdf, dest) = (tmp.join("photo.pdf"), tmp.join("photo-compressed.pdf"));
+    save_photo(&pdf);
+    let mut sizes = Vec::new();
+    for mode in ["keep", "200dpi", "150dpi", "100dpi", "75dpi"] {
+        assert!(tmp.run(&[&pdf, "--images", mode]).ok);
+        sizes.push((size(&dest), mode));
+        fs::remove_file(&dest).unwrap();
+    }
+    assert!(
+        sizes.is_sorted_by(|worse, better| worse.0 > better.0),
+        "{sizes:?}"
+    );
+    for (max_size, mode) in &sizes {
+        // high --min-red doesn't stop a file from getting below the limit
+        let out = tmp.run(&[&pdf, "--max-size", &max_size.to_string(), "--min-red", "99"]);
+        assert!(out.ok, "{}", out.stderr);
+        assert_contains(
+            &out.stdout,
+            &format!("smaller with --images {mode}. Saved as"),
+        );
+        assert_eq!(size(&dest), *max_size);
+        fs::remove_file(&dest).unwrap();
+    }
+    // --min-red counts for files that already fit
+    let out = tmp.run(&[&pdf, "--max-size", "5MB", "--min-red", "99"]);
+    assert_contains(&out.stdout, "(needs more than 99%), kept original.");
+    let out = tmp.run(&[&pdf, "--max-size", "1KB"]);
+    assert!(!out.ok);
+    assert_contains(&out.stderr, "as small as it gets, still above --max-size");
+    assert!(!fs::exists(&dest).unwrap());
+}
+
+#[test]
+fn dry_run_explains_sizes_and_saves_nothing() {
+    let tmp = TempDir::new();
+    let (pdf, outdir) = (tmp.join("photo.pdf"), tmp.join("out"));
+    save_photo(&pdf);
+    let original = fs::read(&pdf).unwrap();
+    for (args, expected) in [
+        (
+            &["-o", &*outdir][..],
+            "Not saved, this is a dry run.\n  images ",
+        ),
+        (
+            &["-i", "--images", "150dpi"],
+            "  text and graphics    28.0B -> 28.0B\n",
+        ),
+        (
+            &["--images", "200dpi", "--min-red", "99"],
+            "kept original.\n  images ",
+        ),
+    ] {
+        let out = tmp.run(&[&[&*pdf, "--dry-run"], args].concat());
+        assert!(out.ok, "{}", out.stderr);
+        assert_contains(&out.stdout, expected);
+        assert_eq!(fs::read(&pdf).unwrap(), original);
+        assert_eq!(fs::read_dir(tmp.join("")).unwrap().count(), 1, "{args:?}");
+    }
+}
+
+#[test]
+fn images_are_recompressed_only_once_per_quality() {
+    let tmp = TempDir::new();
+    let (pdf, small) = (tmp.join("photo.pdf"), tmp.join("photo-compressed.pdf"));
+    save_photo(&pdf);
+    assert!(tmp.run(&[&pdf, "--images", "150dpi"]).ok);
+    for (mode, is_kept) in [("200dpi", true), ("150dpi", true), ("100dpi", false)] {
+        let out = tmp.run(&[&small, "-n", "--images", mode]);
+        assert!(out.ok, "{}", out.stderr);
+        let kept = out.stdout.contains("): already recompressed before\n");
+        assert_eq!(kept, is_kept, "{}", out.stdout);
+    }
+}
+
 #[test]
 fn write_failure_is_per_file_and_stats_still_written() {
     let tmp = TempDir::new();
@@ -194,7 +303,7 @@ fn write_failure_is_per_file_and_stats_still_written() {
     assert!(!out.ok, "partial failure must exit non-zero");
     let dest_a = tmp.join("a-compressed.pdf");
     assert_contains(&out.stdout, &format!("[1/2] '{pdf_a}'"));
-    assert_contains(&out.stderr, &format!("[2/2] '{pdf_b}': 13.0KB -> "));
+    assert_contains(&out.stderr, &format!("[2/2] '{pdf_b}': 13.3KB -> "));
     assert_contains(&out.stderr, ", failed: ");
 
     let csv = fs::read_to_string(&stats).unwrap();
@@ -264,6 +373,14 @@ fn input_errors_fail_before_any_file_is_written() {
             "1 input files aren't PDFs",
         ),
         (vec![&pdf, "-i", "-s", "x"], "cannot be used with"),
+        (
+            vec![&pdf, "--max-size", "big"],
+            "expected a size like 5MB or 800KB",
+        ),
+        (
+            vec![&pdf, "--max-size", "1MB", "--images", "150dpi"],
+            "cannot be used with",
+        ),
     ]
     .into_iter()
     .chain(case_insensitive)

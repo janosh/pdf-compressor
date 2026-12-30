@@ -1,24 +1,25 @@
 //! Lossy image recompression: lowers the resolution of images far above the target and
 //! re-encodes them as JPEG at the lowest quality that still looks like the original.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::BTreeMap;
 
 use clap::ValueEnum;
 use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
-use lopdf::content::Content;
-use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
+use lopdf::{Dictionary, Document, Object, Stream};
 use rayon::prelude::*;
 use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::bytestream::ZCursor;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 
-use crate::pdf::{deflate, inflate, unpack};
+use crate::pdf::{Progress, deflate, inflate, map_streams, resolve, unpack};
+use crate::placement::shown_images;
 use crate::visual::{self, Limits};
+use crate::{jpeg, png};
 
-/// What may happen to embedded images.
+/// What may happen to embedded images, from best to smallest.
 #[derive(Clone, Copy, Debug, Default, PartialEq, ValueEnum)]
 pub enum ImageMode {
     /// Leave every pixel as it is.
@@ -27,245 +28,74 @@ pub enum ImageMode {
     /// About 200 dpi, close to the original even when zoomed in.
     #[value(name = "200dpi")]
     Dpi200,
-    /// About 150 dpi, smallest files.
+    /// About 150 dpi, looks the same at normal size.
     #[value(name = "150dpi")]
     Dpi150,
+    /// About 100 dpi, slightly blurry.
+    #[value(name = "100dpi")]
+    Dpi100,
+    /// About 75 dpi, blurry, smallest files.
+    #[value(name = "75dpi")]
+    Dpi75,
 }
+
+/// Key noting the resolution images were recompressed for. Doing it again would lose more quality.
+const DONE: &str = "PdfCompressorDpi";
+
+/// Number and total size of the images left alone for each reason.
+pub type Skipped = BTreeMap<&'static str, (usize, u64)>;
 
 /// Replace images whose recompressed version is at least 10% smaller.
-pub fn shrink(doc: &mut Document, mode: ImageMode) {
+pub fn shrink(doc: &mut Document, mode: ImageMode, progress: Progress) -> Skipped {
     let (dpi, limits) = match mode {
-        ImageMode::Keep => return,
+        ImageMode::Keep => return Skipped::new(),
         ImageMode::Dpi200 => (200.0, visual::STRICT),
         ImageMode::Dpi150 => (150.0, visual::RELAXED),
+        ImageMode::Dpi100 => (100.0, visual::ROUGH),
+        ImageMode::Dpi75 => (75.0, visual::ROUGHEST),
     };
-    let replaced: Vec<_> = shown_images(doc)
-        .par_iter()
-        .filter_map(|(&id, shown)| {
-            let image = doc.get_object(id).and_then(Object::as_stream).ok()?;
-            let scale = dpi * shown.inch_per_px;
-            let smaller = if shown.is_mask {
-                shrink_mask(doc, image, scale, &limits)
-            } else {
-                shrink_colors(doc, image, scale, &limits)
-            };
-            Some((id, smaller?))
-        })
-        .collect();
-    for (id, stream) in replaced {
-        doc.objects.insert(id, Object::Stream(stream));
-    }
-}
-
-// === Finding out how large images are shown ===
-
-type Matrix = [f64; 6];
-
-fn concat(inner: Matrix, outer: Matrix) -> Matrix {
-    let [a, b, c, d, e, f] = inner;
-    let [oa, ob, oc, od, oe, of] = outer;
-    [
-        a * oa + b * oc,
-        a * ob + b * od,
-        c * oa + d * oc,
-        c * ob + d * od,
-        e * oa + f * oc + oe,
-        e * ob + f * od + of,
-    ]
-}
-
-fn matrix(operands: &[Object]) -> Option<Matrix> {
-    let numbers = operands
-        .iter()
-        .map(|num| num.as_float().ok().map(f64::from));
-    numbers.collect::<Option<Vec<_>>>()?.try_into().ok()
-}
-
-#[derive(Default)]
-struct Shown {
-    /// At the largest size it's shown at.
-    inch_per_px: f64,
-    /// Sets the transparency of another image.
-    is_mask: bool,
-}
-
-struct Walker<'a> {
-    doc: &'a Document,
-    shown: HashMap<ObjectId, Shown>,
-    forms: HashSet<ObjectId>,
-    n_draws: usize,
-    forgotten: HashSet<ObjectId>,
-}
-
-// Every image whose uses are all known, including soft masks.
-fn shown_images(doc: &Document) -> HashMap<ObjectId, Shown> {
-    let mut walker = Walker {
-        doc,
-        shown: HashMap::new(),
-        forms: HashSet::new(),
-        n_draws: 0,
-        forgotten: HashSet::new(),
+    let shown = shown_images(doc);
+    let recompress = |id, image: &Stream| {
+        let shown = shown.as_ref().ok_or("on pages that can't be read")?;
+        let shown = shown
+            .get(&id)
+            .ok_or("can't be resized safely, e.g. because annotations or patterns also use them")?;
+        let done = image.dict.get(DONE.as_bytes()).and_then(Object::as_float);
+        if done.is_ok_and(|done| f64::from(done) <= dpi) {
+            return Err("already recompressed before");
+        }
+        let scale = dpi * shown.inch_per_px;
+        if shown.is_mask {
+            shrink_mask(doc, image, scale, &limits)
+        } else {
+            shrink_colors(doc, image, scale, &limits)
+        }
     };
-    for page in doc.page_iter() {
-        let unit = inherited(doc, page, b"UserUnit")
-            .and_then(|unit| unit.as_float().ok())
-            .map_or(1.0, f64::from);
-        let resources = inherited(doc, page, b"Resources").and_then(|res| res.as_dict().ok());
-        let mut content = Vec::new();
-        for id in doc.get_page_contents(page) {
-            let part = doc.get_object(id).and_then(Object::as_stream);
-            let Some(part) = part.ok().and_then(unpack) else {
-                return HashMap::new();
-            };
-            content.extend(part);
-            content.push(b'\n');
-        }
-        let scale = unit / 72.0;
-        let base = [scale, 0.0, 0.0, scale, 0.0, 0.0];
-        if walker.visit(&content, resources, base, 0).is_none() {
-            return HashMap::new();
-        }
-    }
-    for (id, object) in &doc.objects {
-        // draws images but isn't part of a page's content, e.g. a pattern
-        let is_unwalked = object
-            .as_stream()
-            .is_ok_and(|stream| stream.dict.has(b"Resources"))
-            && !walker.forms.contains(id);
-        walker.forget(object, is_unwalked);
-    }
-    walker.shown
-}
-
-pub fn resolve<'a>(doc: &'a Document, object: Option<&'a Object>) -> Option<&'a Object> {
-    doc.dereference(object?).ok().map(|(_, object)| object)
-}
-
-// A page attribute, looked up in parent nodes if the page doesn't set it.
-fn inherited<'a>(doc: &'a Document, page: ObjectId, key: &[u8]) -> Option<&'a Object> {
-    let mut node = doc.get_dictionary(page).ok()?;
-    for _ in 0..100 {
-        if let Some(value) = resolve(doc, node.get(key).ok()) {
-            return Some(value);
-        }
-        node = resolve(doc, node.get(b"Parent").ok())?.as_dict().ok()?;
-    }
-    None
-}
-
-fn soft_mask(doc: &Document, image: ObjectId) -> Option<(ObjectId, &Dictionary)> {
-    let image = &doc.get_object(image).ok()?.as_stream().ok()?.dict;
-    let id = image.get(b"SMask").ok()?.as_reference().ok()?;
-    Some((id, &doc.get_object(id).ok()?.as_stream().ok()?.dict))
-}
-
-impl Walker<'_> {
-    // None if the content can't be understood, so image sizes are unknown.
-    fn visit(
-        &mut self,
-        content: &[u8],
-        resources: Option<&Dictionary>,
-        base: Matrix,
-        depth: u8,
-    ) -> Option<()> {
-        let (doc, mut ctm, mut stack) = (self.doc, base, Vec::new());
-        for op in Content::decode(content).ok()?.operations {
-            match op.operator.as_str() {
-                "q" => stack.push(ctm),
-                "Q" => ctm = stack.pop().unwrap_or(ctm),
-                "cm" => ctm = concat(matrix(&op.operands)?, ctm),
-                "Do" => {
-                    let name = op.operands.first()?.as_name().ok()?;
-                    let dict = resolve(doc, resources.and_then(|res| res.get(b"XObject").ok()));
-                    let Some(Ok(id)) = dict
-                        .and_then(|dict| dict.as_dict().ok()?.get(name).ok())
-                        .map(Object::as_reference)
-                    else {
-                        continue;
-                    };
-                    let stream = doc.get_object(id).ok()?.as_stream().ok()?;
-                    match stream.dict.get(b"Subtype").and_then(Object::as_name) {
-                        Ok(b"Image") => {
-                            if let Some((mask_id, mask)) = soft_mask(doc, id) {
-                                let shown = self.record(mask_id, mask, ctm)?;
-                                shown.is_mask = true;
-                                if mask.has(b"Matte") {
-                                    // ties the mask's pixels to the image's, so keep both
-                                    shown.inch_per_px = f64::INFINITY;
-                                    continue;
-                                }
-                            }
-                            self.record(id, &stream.dict, ctm)?;
-                        }
-                        Ok(b"Form") => {
-                            // forms that draw each other can take forever
-                            self.n_draws += 1;
-                            if depth > 20 || self.n_draws > 1_000_000 {
-                                return None;
-                            }
-                            self.forms.insert(id);
-                            let own = resolve(doc, stream.dict.get(b"Resources").ok());
-                            let own = own.and_then(|res| res.as_dict().ok()).or(resources);
-                            let form = resolve(doc, stream.dict.get(b"Matrix").ok());
-                            let form = match form {
-                                Some(form) => concat(matrix(form.as_array().ok()?)?, ctm),
-                                None => ctm,
-                            };
-                            let content = unpack(stream)?;
-                            self.visit(&content, own, form, depth + 1)?;
-                        }
-                        _ => {}
-                    }
-                }
-                _ => {}
+    let step = format!("recompressing images at {dpi} dpi");
+    let results = map_streams(doc, &step, progress, is_image, |id, image| {
+        Some((id, image.content.len() as u64, recompress(id, image)))
+    });
+    let mut skipped = Skipped::new();
+    for (id, size, result) in results {
+        match result {
+            Ok(mut stream) => {
+                stream.dict.set(DONE, dpi as i64);
+                doc.objects.insert(id, Object::Stream(stream));
+            }
+            Err(reason) => {
+                let (count, total) = skipped.entry(reason).or_default();
+                *count += 1;
+                *total += size;
             }
         }
-        Some(())
     }
-
-    fn record(
-        &mut self,
-        id: ObjectId,
-        image: &Dictionary,
-        [a, b, c, d, ..]: Matrix,
-    ) -> Option<&mut Shown> {
-        let (width, height) = dimensions(image)?;
-        let inch_per_px = (a.hypot(b) / width as f64).max(c.hypot(d) / height as f64);
-        let shown = self.shown.entry(id).or_default();
-        shown.inch_per_px = shown.inch_per_px.max(inch_per_px);
-        Some(shown)
-    }
-
-    // Drop images that annotations, Type 3 fonts, soft mask groups or anything else that wasn't
-    // walked (`is_unwalked`) also draw, since they may be shown larger there.
-    fn forget(&mut self, object: &Object, is_unwalked: bool) {
-        let dict = match object {
-            Object::Reference(id) if is_unwalked && self.forgotten.insert(*id) => {
-                self.shown.remove(id);
-                if let Ok(object) = self.doc.get_object(*id) {
-                    self.forget(object, true);
-                }
-                return;
-            }
-            Object::Array(items) => {
-                for item in items {
-                    self.forget(item, is_unwalked);
-                }
-                return;
-            }
-            Object::Dictionary(dict) => dict,
-            Object::Stream(stream) => &stream.dict,
-            _ => return,
-        };
-        let is_unwalked = is_unwalked || dict.has(b"CharProcs");
-        for (key, value) in dict {
-            let is_group = key == b"G" && dict.has(b"S");
-            self.forget(value, is_unwalked || is_group || key == b"AP");
-        }
-    }
+    skipped
 }
 
-// === Recompressing one image ===
+pub fn is_image(stream: &Stream) -> bool {
+    let kind = stream.dict.get(b"Subtype").and_then(Object::as_name);
+    kind.is_ok_and(|kind| kind == b"Image")
+}
 
 pub fn dimensions(image: &Dictionary) -> Option<(usize, usize)> {
     let side = |key| image.get(key).ok()?.as_i64().ok()?.try_into().ok();
@@ -328,23 +158,38 @@ fn channels(doc: &Document, space: &Object) -> Option<usize> {
     }
 }
 
-// `scale` is the target resolution over the image's own.
-fn shrink_colors(doc: &Document, image: &Stream, scale: f64, limits: &Limits) -> Option<Stream> {
+const SMALL: &str = "already small enough";
+const VISIBLE: &str = "would visibly change";
+const ONE_BIT: &str = "1 bit per pixel, so only compressed without loss";
+const UNUSUAL_COLORS: &str = "unusual color space";
+const UNUSUAL_ENCODING: &str = "unusual or damaged encoding";
+
+// `scale` is the target resolution over the image's own. Errors say why the image stays.
+fn shrink_colors(
+    doc: &Document,
+    image: &Stream,
+    scale: f64,
+    limits: &Limits,
+) -> Result<Stream, &'static str> {
     let dict = &image.dict;
     let is_stencil = matches!(dict.get(b"ImageMask"), Ok(Object::Boolean(true)));
-    // an array in /Mask makes exact colors transparent, which JPEG can't keep
-    let has_color_key =
-        resolve(doc, dict.get(b"Mask").ok()).is_some_and(|mask| mask.as_array().is_ok());
-    if is_stencil || has_color_key || image.content.len() < 4000 {
-        return None;
+    if is_stencil || matches!(dict.get(b"BitsPerComponent"), Ok(Object::Integer(1))) {
+        return Err(ONE_BIT);
     }
-    let space = dict.get(b"ColorSpace").ok()?;
+    if image.content.len() < 4000 {
+        return Err(SMALL);
+    }
+    // an array in /Mask makes exact colors transparent, which JPEG can't keep
+    if resolve(doc, dict.get(b"Mask").ok()).is_some_and(|mask| mask.as_array().is_ok()) {
+        return Err("exact colors are transparent");
+    }
+    let space = dict.get(b"ColorSpace").map_err(|_| UNUSUAL_COLORS)?;
     let mut new_dict = dict.clone();
-    let pixels = match colors(doc, space)? {
+    let pixels = match colors(doc, space).ok_or(UNUSUAL_COLORS)? {
         Colors::Direct(channels) => {
-            let mut pixels = decode(image, channels)?;
+            let mut pixels = decode(image, channels).ok_or(UNUSUAL_ENCODING)?;
             // Photoshop stores CMYK inverted, which the visual check would misjudge
-            if is_inverted(doc, dict)? {
+            if is_inverted(doc, dict).ok_or(UNUSUAL_COLORS)? {
                 pixels
                     .data
                     .iter_mut()
@@ -355,33 +200,29 @@ fn shrink_colors(doc: &Document, image: &Stream, scale: f64, limits: &Limits) ->
         }
         Colors::Palette(base, channels, palette) => {
             if dict.has(b"Decode") {
-                return None;
+                return Err(UNUSUAL_COLORS);
             }
             new_dict.set("ColorSpace", base.clone());
-            let indexes = decode(image, 1)?;
+            let indexes = decode(image, 1).ok_or(UNUSUAL_ENCODING)?;
             let color = |&idx: &u8| {
                 palette.get(usize::from(idx) * channels..(usize::from(idx) + 1) * channels)
             };
-            let data = indexes
-                .data
-                .iter()
-                .map(color)
-                .collect::<Option<Vec<_>>>()?
-                .concat();
+            let data = indexes.data.iter().map(color);
+            let data = data.collect::<Option<Vec<_>>>().ok_or(UNUSUAL_COLORS)?;
             Pixels {
                 channels,
-                data,
+                data: data.concat(),
                 ..indexes
             }
         }
     };
-    let pixels = lower_resolution(pixels, scale, limits)?;
-    let jpeg = smallest_jpeg(&pixels, limits)?;
+    let pixels = lower_resolution(pixels, scale, limits).ok_or(UNUSUAL_ENCODING)?;
+    let jpeg = smallest_jpeg(&pixels, limits).ok_or(VISIBLE)?;
     if jpeg.len() * 10 > image.content.len() * 9 {
-        return None;
+        return Err(SMALL);
     }
     new_dict.set("Filter", "DCTDecode");
-    Some(rebuild(new_dict, &pixels, jpeg))
+    Ok(rebuild(new_dict, &pixels, jpeg))
 }
 
 // None if /Decode maps colors in any other way than keeping or inverting them.
@@ -401,23 +242,31 @@ fn is_inverted(doc: &Document, image: &Dictionary) -> Option<bool> {
     }
 }
 
-fn shrink_mask(doc: &Document, mask: &Stream, scale: f64, limits: &Limits) -> Option<Stream> {
+fn shrink_mask(
+    doc: &Document,
+    mask: &Stream,
+    scale: f64,
+    limits: &Limits,
+) -> Result<Stream, &'static str> {
     if scale >= MAX_SCALE {
-        return None;
+        return Err(SMALL);
     }
-    let Colors::Direct(1) = colors(doc, mask.dict.get(b"ColorSpace").ok()?)? else {
-        return None;
+    let space = mask.dict.get(b"ColorSpace").ok();
+    let Some(Colors::Direct(1)) = space.and_then(|space| colors(doc, space)) else {
+        return Err(UNUSUAL_COLORS);
     };
-    let original = decode(mask, 1)?;
+    let original = decode(mask, 1).ok_or(UNUSUAL_ENCODING)?;
     let width = original.width;
-    let pixels = lower_resolution(original, scale, limits)?;
-    let data = deflate(&pixels.data);
-    if pixels.width == width || data.len() * 10 > mask.content.len() * 9 {
-        return None;
+    let pixels = lower_resolution(original, scale, limits).ok_or(UNUSUAL_ENCODING)?;
+    if pixels.width == width {
+        return Err(VISIBLE);
     }
     let mut dict = mask.dict.clone();
     dict.set("Filter", "FlateDecode");
-    Some(rebuild(dict, &pixels, data))
+    let mut smaller = rebuild(dict, &pixels, deflate(&pixels.data));
+    png::shrink(&mut smaller, &pixels.data);
+    let is_smaller = smaller.content.len() * 10 <= mask.content.len() * 9;
+    is_smaller.then_some(smaller).ok_or(SMALL)
 }
 
 fn rebuild(mut dict: Dictionary, pixels: &Pixels, content: Vec<u8>) -> Stream {
@@ -479,7 +328,7 @@ fn decode_jpeg_2000(jpeg: &[u8], width: usize, height: usize, channels: usize) -
     })
 }
 
-fn decode_jpeg(jpeg: &[u8], channels: usize) -> Option<Pixels> {
+pub fn decode_jpeg(jpeg: &[u8], channels: usize) -> Option<Pixels> {
     let space = match channels {
         1 => ColorSpace::Luma,
         3 => ColorSpace::RGB,
@@ -513,8 +362,11 @@ const MAX_SCALE: f64 = 0.8;
 fn lower_resolution(pixels: Pixels, mut scale: f64, limits: &Limits) -> Option<Pixels> {
     while scale < MAX_SCALE {
         // seen at 1.5 times the target resolution, i.e. zoomed in, but not down to the grain
-        let view = resize_by(&pixels, (1.5 * scale).min(0.75))?;
-        let smaller = resize_by(&pixels, scale)?;
+        let (view, smaller) = rayon::join(
+            || resize_by(&pixels, (1.5 * scale).min(0.75)),
+            || resize_by(&pixels, scale),
+        );
+        let (view, smaller) = (view?, smaller?);
         let enlarged = resize(&smaller, view.width, view.height)?;
         if visual::looks_same(&view, &enlarged, &limits.for_resizing()) {
             return Some(smaller);
@@ -559,8 +411,6 @@ fn resize(pixels: &Pixels, width: usize, height: usize) -> Option<Pixels> {
 fn encode_jpeg(pixels: &Pixels, quality: u8, sampling: SamplingFactor) -> Option<Vec<u8>> {
     let mut jpeg = Vec::new();
     let mut encoder = Encoder::new(&mut jpeg, quality);
-    encoder.set_progressive(true);
-    encoder.set_optimized_huffman_tables(true);
     encoder.set_sampling_factor(sampling);
     let (width, height) = (
         pixels.width.try_into().ok()?,
@@ -596,14 +446,14 @@ fn smallest_jpeg(pixels: &Pixels, limits: &Limits) -> Option<Vec<u8>> {
                 low = quality + 1;
             }
         }
-        best
+        best.map(|jpeg| jpeg::repack(&jpeg).unwrap_or(jpeg))
     };
     samplings.par_iter().filter_map(search).min_by_key(Vec::len)
 }
 
 #[cfg(test)]
 mod tests {
-    use lopdf::dictionary;
+    use lopdf::{ObjectId, dictionary};
 
     use super::*;
 
@@ -668,7 +518,7 @@ mod tests {
     }
 
     fn shrunk(doc: &mut Document, id: ObjectId, mode: ImageMode) -> Stream {
-        shrink(doc, mode);
+        shrink(doc, mode, &|_, _| {});
         doc.get_object(id).unwrap().as_stream().unwrap().clone()
     }
 
@@ -983,6 +833,6 @@ mod tests {
             form_id,
             form("/A Do /A Do", form_id, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
         );
-        assert!(shown_images(&doc).is_empty());
+        assert!(shown_images(&doc).is_none());
     }
 }

@@ -3,8 +3,13 @@
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write;
 use std::fs;
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 
+use clap::ValueEnum;
+
+use crate::images::ImageMode;
+use crate::pdf::Report;
 use crate::{Result, io_err, pdf};
 
 /// Suffix appended to compressed file names unless `--suffix` overrides it.
@@ -19,10 +24,23 @@ const TRASH_HINT: &str = if cfg!(target_os = "macos") {
     ""
 };
 
+/// When to keep a compressed PDF, besides being smaller than the original.
+#[derive(Clone, Copy)]
+pub struct Goal {
+    /// More than this many percent have to be saved.
+    pub min_pct: u8,
+    /// Try each image mode, best first, until the PDF has at most this many bytes.
+    pub max_size: Option<u64>,
+    /// Only report what would happen.
+    pub dry_run: bool,
+}
+
 pub enum Action {
     /// Written to this path. Equal to the input path when the original was replaced (and
     /// moved to the trash).
     Saved(PathBuf),
+    /// Would have been saved without `--dry-run`.
+    WouldSave,
     /// Compression didn't beat `min_size_reduction`, nothing was written.
     KeptOriginal,
     /// Reading, compressing or writing the file failed. The original is untouched unless the
@@ -36,6 +54,8 @@ pub struct FileStats {
     pub original_size: u64,
     pub compressed_size: u64,
     pub action: Action,
+    /// None if compressing failed.
+    pub report: Option<Report>,
 }
 
 impl FileStats {
@@ -163,24 +183,39 @@ fn normalize(path: &Path) -> Result<PathBuf> {
     Ok(key)
 }
 
-/// Compress `pdf` into `dest` if that makes it more than `min_pct` percent smaller. `dest == pdf`
-/// replaces the original, which is moved to the trash. Failures are recorded as
-/// `Action::Failed`, not returned, so other files go on.
-pub fn compress(pdf: &Path, dest: &Path, options: &pdf::Options, min_pct: u8) -> FileStats {
+/// Compress `pdf` into `dest` if that meets the `goal`. `dest == pdf` replaces the original, which
+/// is moved to the trash. Failures are recorded as `Action::Failed`, not returned, so other
+/// files go on.
+pub fn compress(pdf: &Path, dest: &Path, options: &pdf::Options, goal: Goal) -> FileStats {
     let mut stat = FileStats {
         path: pdf.to_path_buf(),
         original_size: 0,
         compressed_size: 0,
         action: Action::KeptOriginal,
+        report: None,
     };
     let result = fs::read(pdf).map_err(io_err(pdf)).and_then(|original| {
         stat.original_size = original.len() as u64;
         stat.compressed_size = stat.original_size;
-        let bytes = pdf::compress(&original, options)?;
+        let (bytes, report) = compress_to(goal.max_size, &original, options)?;
         stat.compressed_size = bytes.len() as u64;
-        if worth_keeping(&stat, min_pct) {
-            place(pdf, dest, &bytes, move_to_trash)?;
-            stat.action = Action::Saved(dest.to_path_buf());
+        stat.report = Some(report);
+        let is_too_large = |size| goal.max_size.is_some_and(|max_size| size > max_size);
+        if is_too_large(stat.compressed_size.min(stat.original_size)) {
+            return Err("that's as small as it gets, still above --max-size".to_owned());
+        }
+        // getting below the largest allowed size is worth any reduction
+        let min_pct = if is_too_large(stat.original_size) {
+            0
+        } else {
+            goal.min_pct
+        };
+        if worth_keeping(stat.original_size, stat.compressed_size, min_pct) {
+            stat.action = Action::WouldSave;
+            if !goal.dry_run {
+                place(pdf, dest, &bytes, move_to_trash)?;
+                stat.action = Action::Saved(dest.to_path_buf());
+            }
         }
         Ok(())
     });
@@ -190,10 +225,48 @@ pub fn compress(pdf: &Path, dest: &Path, options: &pdf::Options, min_pct: u8) ->
     stat
 }
 
+// Compress in the first image mode that gets to `max_size`, or in the last one. Without a
+// `max_size`, in the one from `options`.
+fn compress_to(
+    max_size: Option<u64>,
+    original: &[u8],
+    options: &pdf::Options,
+) -> Result<(Vec<u8>, Report)> {
+    let compress = |images| {
+        let options = pdf::Options { images, ..*options };
+        survive(|| pdf::compress(original, &options))
+    };
+    let Some(max_size) = max_size else {
+        return compress(options.images);
+    };
+    let (&last, others) = ImageMode::value_variants()
+        .split_last()
+        .expect("there are image modes");
+    for &images in others {
+        let result = compress(images)?;
+        // originals are kept if they are smaller
+        let size = result.0.len().min(original.len());
+        if size as u64 <= max_size {
+            return Ok(result);
+        }
+    }
+    compress(last)
+}
+
+// Turn a crash into an error, so one strange PDF doesn't stop a batch.
+fn survive<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|_| {
+        let issues = concat!(env!("CARGO_PKG_REPOSITORY"), "/issues");
+        Err(format!(
+            "this PDF crashes pdf-compressor, please report it at {issues}"
+        ))
+    })
+}
+
 // Strictly more than `min_pct` percent smaller, in exact integer arithmetic.
-fn worth_keeping(stats: &FileStats, min_pct: u8) -> bool {
-    let reduction = i128::from(stats.reduction());
-    reduction > 0 && reduction * 100 > i128::from(min_pct) * i128::from(stats.original_size)
+fn worth_keeping(original: u64, compressed: u64, min_pct: u8) -> bool {
+    let reduction = i128::from(original) - i128::from(compressed);
+    reduction > 0 && reduction * 100 > i128::from(min_pct) * i128::from(original)
 }
 
 // Write `bytes` to `dest` atomically: a temp file in the same dir, renamed over `dest`.
@@ -293,6 +366,7 @@ pub fn write_stats(stats: &[FileStats], path: &Path) -> Result<()> {
         let action = match &stat.action {
             Action::Saved(dest) if dest == &stat.path => "replaced original".to_owned(),
             Action::Saved(dest) => format!("saved as {}", dest.display()),
+            Action::WouldSave => "would save".to_owned(),
             Action::KeptOriginal => "kept original".to_owned(),
             Action::Failed(err) => format!("failed: {err}"),
         };
@@ -306,6 +380,8 @@ pub fn write_stats(stats: &[FileStats], path: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use rayon::prelude::*;
+
     use super::*;
 
     fn stat(original_size: u64, compressed_size: u64) -> FileStats {
@@ -314,7 +390,29 @@ mod tests {
             original_size,
             compressed_size,
             action: Action::KeptOriginal,
+            report: None,
         }
+    }
+
+    #[test]
+    fn crashes_become_errors() {
+        assert_eq!(survive(|| Ok(1)), Ok(1));
+        assert_eq!(
+            survive::<()>(|| Err("damaged".to_owned())),
+            Err("damaged".to_owned())
+        );
+        // also from the threads that work on images
+        let crash = || {
+            (0..99)
+                .into_par_iter()
+                .map(|idx| 1 / (idx - 50))
+                .sum::<i32>()
+        };
+        let err = survive(|| Ok(crash())).unwrap_err();
+        assert!(
+            err.contains("please report it at https://github.com/"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -391,7 +489,7 @@ mod tests {
             (u64::MAX / 2, 1, 99, true),
         ] {
             assert_eq!(
-                worth_keeping(&stat(orig, comp), min_pct),
+                worth_keeping(orig, comp, min_pct),
                 expected,
                 "{orig} -> {comp} at {min_pct}%"
             );

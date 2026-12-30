@@ -1,0 +1,8 @@
+# prek reads hooks from this file name, it has no format of its own
+- id: pdf-compressor
+  name: compress PDFs
+  description: Compress PDFs in place without changing how they look
+  entry: pdf-compressor --inplace
+  args: [--] # file names may start with a hyphen
+  language: rust
+  types: [pdf]

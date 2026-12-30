@@ -25,6 +25,16 @@ pub const RELAXED: Limits = Limits {
     color: 1.6,
     smooth: 0.35,
 };
+pub const ROUGH: Limits = Limits {
+    detail: 0.75,
+    color: 3.0,
+    smooth: 0.7,
+};
+pub const ROUGHEST: Limits = Limits {
+    detail: 0.55,
+    color: 5.0,
+    smooth: 1.2,
+};
 
 /// How much lower `detail` may be in color than in lightness.
 const COLOR_SLACK: f32 = 0.2;

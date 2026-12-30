@@ -112,7 +112,7 @@ fn decode_ccitt(doc: &Document, image: &Stream, width: usize, height: usize) -> 
     let mut rows = FaxRows {
         width,
         black: u8::from(!flag("BlackIs1", false)?),
-        pixels: Vec::new(),
+        pixels: Vec::with_capacity(width * height),
     };
     hayro_ccitt::decode(&image.content, &mut rows, &settings).ok()?;
     Some(rows.pixels)

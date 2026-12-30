@@ -154,8 +154,8 @@ pub fn unpack(stream: &Stream) -> Option<Vec<u8>> {
     let settings = [b"Filter".as_slice(), b"DecodeParms"].map(|key| stream.dict.get(key));
     // lopdf ignores predictors in Brotli data
     let filters = stream.filters().unwrap_or_default();
-    if settings.into_iter().flatten().any(has_reference) || filters.contains(&&b"BrotliDecode"[..])
-    {
+    let is_misread = filters.contains(&&b"BrotliDecode"[..]) && stream.dict.has(b"DecodeParms");
+    if is_misread || settings.into_iter().flatten().any(has_reference) {
         return None;
     }
     stream.get_plain_content_with_limit(MAX_SIZE).ok()
@@ -408,7 +408,10 @@ mod tests {
         let predictor = || dictionary! { "Predictor" => 15, "Columns" => 3 };
         assert_eq!(unpack(&stream(predictor().into())).unwrap(), b"abcdef");
         let brotli = dictionary! { "Filter" => "BrotliDecode" };
-        assert_eq!(unpack(&Stream::new(brotli, vec![0x3b])), None);
+        let mut brotli = Stream::new(brotli, b"\x0b\x01\x80abc\x03".to_vec());
+        assert_eq!(unpack(&brotli).unwrap(), b"abc");
+        brotli.dict.set("DecodeParms", predictor());
+        assert_eq!(unpack(&brotli), None);
         let unfiltered = Stream::new(dictionary! { "Filter" => vec![] }, b"abc".to_vec());
         assert_eq!(unpack(&unfiltered).unwrap(), b"abc");
         let mut nested = predictor();

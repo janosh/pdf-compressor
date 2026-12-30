@@ -287,35 +287,41 @@ pub enum Colors<'a> {
 }
 
 pub fn colors<'a>(doc: &'a Document, space: &'a Object) -> Option<Colors<'a>> {
+    let parts = resolve(doc, Some(space))?
+        .as_array()
+        .map_or(&[][..], |parts| parts);
+    let kind = resolve(doc, parts.first()).and_then(|kind| kind.as_name().ok());
+    if kind != Some(b"Indexed") {
+        return channels(doc, space).map(Colors::Direct);
+    }
+    let base = parts.get(1)?;
+    let palette = match resolve(doc, parts.get(3))? {
+        Object::String(bytes, _) => bytes.clone(),
+        Object::Stream(stream) => unpack(stream)?,
+        _ => return None,
+    };
+    Some(Colors::Palette(base, channels(doc, base)?, palette))
+}
+
+// How many channels a color space without a palette has.
+fn channels(doc: &Document, space: &Object) -> Option<usize> {
     let space = resolve(doc, Some(space))?;
     if let Ok(name) = space.as_name() {
         return match name {
-            b"DeviceGray" => Some(Colors::Direct(1)),
-            b"DeviceRGB" => Some(Colors::Direct(3)),
-            b"DeviceCMYK" => Some(Colors::Direct(4)),
+            b"DeviceGray" => Some(1),
+            b"DeviceRGB" => Some(3),
+            b"DeviceCMYK" => Some(4),
             _ => None,
         };
     }
     let parts = space.as_array().ok()?;
     match resolve(doc, parts.first())?.as_name().ok()? {
-        b"CalGray" => Some(Colors::Direct(1)),
-        b"CalRGB" => Some(Colors::Direct(3)),
+        b"CalGray" => Some(1),
+        b"CalRGB" => Some(3),
         b"ICCBased" => {
             let profile = resolve(doc, parts.get(1))?.as_stream().ok()?;
             let channels = profile.dict.get(b"N").ok()?.as_i64().ok()?;
-            matches!(channels, 1 | 3 | 4).then_some(Colors::Direct(channels as usize))
-        }
-        b"Indexed" => {
-            let base = parts.get(1)?;
-            let Colors::Direct(channels) = colors(doc, base)? else {
-                return None;
-            };
-            let palette = match resolve(doc, parts.get(3))? {
-                Object::String(bytes, _) => bytes.clone(),
-                Object::Stream(stream) => unpack(stream)?,
-                _ => return None,
-            };
-            Some(Colors::Palette(base, channels, palette))
+            matches!(channels, 1 | 3 | 4).then_some(channels as usize)
         }
         _ => None,
     }
@@ -853,6 +859,11 @@ mod tests {
             color.iter().zip(expected).all(|(a, b)| a.abs_diff(*b) < 12),
             "{color:?} vs {expected:?}"
         );
+        // its own base, must not recurse forever
+        let mut looped = space(palette.clone());
+        looped[1] = id.into();
+        doc.set_object(id, looped);
+        assert!(colors(&doc, &id.into()).is_none());
         // indexes beyond the palette
         let (mut doc, [id]) = page([image(&indexes, space(palette[..30].to_vec()))], content);
         assert!(!shrunk(&mut doc, id, ImageMode::Dpi150).dict.has(b"Filter"));

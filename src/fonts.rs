@@ -47,7 +47,7 @@ pub fn shrink(doc: &mut Document, progress: Progress) {
 
 // === Type 1 parser ===
 
-/// Splits PostScript into words, names like `/this` and brackets.
+/// Splits PostScript into words, names like `/this`, brackets and text in parentheses.
 #[derive(Clone)]
 struct Tokens<'a>(&'a [u8]);
 
@@ -55,21 +55,49 @@ impl<'a> Iterator for Tokens<'a> {
     type Item = &'a [u8];
 
     fn next(&mut self) -> Option<&'a [u8]> {
-        let is_bracket = |byte: &u8| b"[]{}()".contains(byte);
-        let start = self.0.iter().position(|byte| !byte.is_ascii_whitespace())?;
-        let text = &self.0[start..];
-        let is_end = |byte: &u8| byte.is_ascii_whitespace() || is_bracket(byte) || *byte == b'/';
-        let end = text[1..].iter().position(is_end);
-        let end = if is_bracket(&text[0]) { Some(0) } else { end };
-        let (token, rest) = text.split_at(end.map_or(text.len(), |end| end + 1));
-        self.0 = rest;
-        Some(token)
+        self.0 = self.0.trim_ascii_start();
+        while self.0.first()? == &b'%' {
+            let end = self.0.iter().position(|byte| b"\r\n".contains(byte))?;
+            self.0 = self.0[end..].trim_ascii_start();
+        }
+        let is_end = |byte: &u8| byte.is_ascii_whitespace() || b"[]{}()/%".contains(byte);
+        let len = match self.0[0] {
+            b'(' => text_len(self.0)?,
+            b'[' | b']' | b'{' | b'}' | b')' => 1,
+            _ => {
+                self.0[1..]
+                    .iter()
+                    .position(is_end)
+                    .unwrap_or(self.0.len() - 1)
+                    + 1
+            }
+        };
+        self.0.split_off(..len)
     }
+}
+
+// Text in parentheses may contain more of them, unpaired ones after a backslash.
+fn text_len(text: &[u8]) -> Option<usize> {
+    let (mut depth, mut is_escaped) = (0, false);
+    let end = text.iter().position(|byte| {
+        if !is_escaped {
+            depth += i32::from(*byte == b'(') - i32::from(*byte == b')');
+        }
+        is_escaped = *byte == b'\\' && !is_escaped;
+        depth == 0
+    });
+    Some(end? + 1)
 }
 
 impl<'a> Tokens<'a> {
     fn number<T: std::str::FromStr>(&mut self) -> Option<T> {
         str::from_utf8(self.next()?).ok()?.parse().ok()
+    }
+
+    // None unless exactly these words follow.
+    fn expect(&mut self, words: &str) -> Option<()> {
+        let mut words = words.split(' ').map(str::as_bytes);
+        words.all(|word| self.next() == Some(word)).then_some(())
     }
 
     // The numbers in brackets.
@@ -89,17 +117,6 @@ impl<'a> Tokens<'a> {
         let (data, rest) = self.0.get(1..)?.split_at_checked(length)?;
         self.0 = rest;
         Some(data)
-    }
-
-    // Text in parentheses, which may contain more of them.
-    fn string(&self) -> Option<&'a [u8]> {
-        let text = self.0.trim_ascii_start().strip_prefix(b"(")?;
-        let mut depth = 1;
-        let end = text.iter().position(|byte| {
-            depth += i32::from(*byte == b'(') - i32::from(*byte == b')');
-            depth == 0
-        });
-        Some(&text[..end?])
     }
 }
 
@@ -131,7 +148,7 @@ fn convert(font: &[u8]) -> Option<Vec<u8>> {
     let split = font.windows(start.len()).position(|part| part == start)?;
     let (public, encrypted) = (&font[..split], &font[split + start.len()..]);
     let mut settings = Settings::new();
-    let mut tokens = Tokens(public.strip_prefix(b"%!")?);
+    let mut tokens = Tokens(public.strip_prefix(b"%!").map(|_| public)?);
     while let Some(token) = tokens.next() {
         if token[0] == b'/' {
             note(&mut settings, token, &tokens);
@@ -225,8 +242,11 @@ struct Glyph {
     /// Three stems with equal gaps, as in an m.
     even_stems: BTreeSet<Stem>,
     parts: Vec<Part>,
+    n_steps: usize,
 }
 
+/// Subroutines that call others many times could take forever. Real glyphs need far less.
+const MAX_STEPS: usize = 100_000;
 /// Most arguments a CFF operator may have.
 const MAX_ARGS: usize = 48;
 
@@ -240,6 +260,10 @@ impl Glyph {
     ) -> Option<bool> {
         while let Some((&byte, rest)) = code.split_first() {
             code = rest;
+            self.n_steps += 1;
+            if self.n_steps > MAX_STEPS {
+                return None;
+            }
             let mut next = || code.split_off_first().copied().map(i64::from);
             let number = match byte {
                 32..=246 => i64::from(byte) - 139,
@@ -553,16 +577,21 @@ fn hinting(settings: &Settings) -> Option<Vec<u8>> {
 
 type Codes<'a> = BTreeMap<&'a [u8], Vec<u8>>;
 
-// Which characters show each glyph unless the PDF says so.
+// Which characters show each glyph unless the PDF says so. None if any other code is involved.
 fn codes(mut encoding: Tokens<'_>) -> Option<Codes<'_>> {
+    encoding.expect("256 array")?;
     let mut names = BTreeMap::new();
     loop {
         match encoding.next()? {
             b"def" => break,
+            b"readonly" => {}
+            b"0" => encoding.expect("1 255 { 1 index exch /.notdef put } for")?,
             b"dup" => {
-                names.insert(encoding.number()?, encoding.next()?.strip_prefix(b"/")?);
+                let code: u8 = encoding.number()?;
+                names.insert(code, encoding.next()?.strip_prefix(b"/")?);
+                encoding.expect("put")?;
             }
-            _ => {}
+            _ => return None,
         }
     }
     let mut codes = Codes::new();
@@ -575,7 +604,8 @@ fn codes(mut encoding: Tokens<'_>) -> Option<Codes<'_>> {
 fn write(settings: &Settings, mut glyphs: Vec<(&[u8], Vec<u8>)>) -> Option<Vec<u8>> {
     let setting = |key: &[u8]| settings.get(key).cloned();
     let encoding = setting(b"/Encoding")??;
-    let is_standard = encoding.clone().next()? == b"StandardEncoding";
+    let mut words = encoding.clone().filter(|word| word != b"readonly");
+    let is_standard = words.next()? == b"StandardEncoding" && words.next()? == b"def";
     let codes = if is_standard {
         Codes::new()
     } else {
@@ -585,7 +615,8 @@ fn write(settings: &Settings, mut glyphs: Vec<(&[u8], Vec<u8>)>) -> Option<Vec<u
     glyphs.sort_by_key(|(name, _)| (*name != b".notdef", !codes.contains_key(name)));
     let names: Vec<_> = glyphs.iter().map(|(name, _)| *name).collect();
     let n_distinct = names.iter().collect::<BTreeSet<_>>().len();
-    if names.first() != Some(&&b".notdef"[..]) || n_distinct < names.len() {
+    // CFF has numbers for 65,000 names
+    if names.first() != Some(&&b".notdef"[..]) || n_distinct < names.len() || n_distinct > 64_000 {
         return None;
     }
     let mut strings = Vec::new();
@@ -621,7 +652,7 @@ fn write(settings: &Settings, mut glyphs: Vec<(&[u8], Vec<u8>)>) -> Option<Vec<u
     let private = hinting(settings)?;
     let mut top = Vec::new();
     if let Some(notice) = setting(b"/Notice") {
-        let [high, low] = number_of(notice?.string()?);
+        let [high, low] = number_of(notice?.next()?.strip_prefix(b"(")?.strip_suffix(b")")?);
         top.extend([28, high, low, 1]);
     }
     let matrix = setting(b"/FontMatrix")??.numbers()?;
@@ -860,6 +891,48 @@ pub mod tests {
     }
 
     #[test]
+    fn comments_and_text_are_not_code() {
+        let font = type_1_font();
+        let with = |old: &str, new: &str| {
+            let at = font
+                .windows(old.len())
+                .position(|part| part == old.as_bytes());
+            let (start, end) = font.split_at(at.unwrap());
+            convert(&[start, new.as_bytes(), &end[old.len()..]].concat())
+        };
+        let paint = "/PaintType 0 def";
+        assert!(convert(&font).is_some());
+        for new in [
+            "% /PaintType 2 def\n/PaintType 0 def",
+            "/Text (% \\) /PaintType 2 (\\\\)) def /PaintType 0 def",
+        ] {
+            assert_eq!(with(paint, new), convert(&font), "{new}");
+        }
+        let commented = "dup 67 /A put % dup 67 /odd put\r";
+        assert_eq!(with("dup 67 /A put", commented), convert(&font));
+    }
+
+    #[test]
+    fn fonts_with_too_many_glyphs_are_left_alone() {
+        let mut settings = Settings::new();
+        let mut tokens = Tokens(
+            b"/Encoding StandardEncoding readonly def /FontMatrix [0.001 0 0 0.001 0 0] def \
+            /FontBBox [0 0 1 1] def /FontName /Test def",
+        );
+        while let Some(token) = tokens.next() {
+            note(&mut settings, token, &tokens);
+        }
+        let names: Vec<_> = (1..=64_000).map(|idx| format!("g{idx}")).collect();
+        let names = names.iter().map(String::as_bytes);
+        let glyphs: Vec<_> = std::iter::once(&b".notdef"[..])
+            .chain(names)
+            .map(|name| (name, vec![14]))
+            .collect();
+        assert!(write(&settings, glyphs[..64_000].to_vec()).is_some());
+        assert_eq!(write(&settings, glyphs), None);
+    }
+
+    #[test]
     fn unusual_fonts_are_left_alone() {
         let font = type_1_font();
         assert!(convert(&font).is_some());
@@ -870,6 +943,17 @@ pub mod tests {
             ("%!PS", "PS%!"),
             ("dup 65 /A", "dup 6x /A"),
             ("[0.001 0 0", "[0.001 0"),
+            (
+                "256 array 0 1 255 {1 index exch /.notdef put} for",
+                "StandardEncoding 256 array copy",
+            ),
+            (
+                "256 array 0 1 255 {1 index exch /.notdef put} for",
+                "[/.notdef /A]",
+            ),
+            ("255 {1 index", "255 {2 index"),
+            ("dup 67 /A put", "dup 67 /A pop"),
+            ("dup 67 /A put", "67 /A put"),
         ] {
             let at = font
                 .windows(old.len())
@@ -889,6 +973,9 @@ pub mod tests {
         ] {
             assert_eq!(convert(&font_with(code)), None, "{code}");
         }
+        let with_steps = |count| format!("0 500 hsbw {}endchar", "dotsection ".repeat(count));
+        assert!(convert(&font_with(&with_steps(9_000))).is_some());
+        assert_eq!(convert(&font_with(&with_steps(100_000))), None);
         for length in 0..font.len() - 600 {
             assert_eq!(convert(&font[..length]), None, "{length}");
         }

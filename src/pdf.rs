@@ -351,7 +351,6 @@ fn repack(stream: &Stream) -> Option<Stream> {
     Some(new).filter(is_smaller)
 }
 
-// Point all references to identical streams (repeated logos, fonts) at the first copy.
 // References to missing objects count as null, except that readers show a blank page for a missing
 // page. Since new objects get the next free numbers, such references could end up pointing at one
 // of them, so they all get a number that stays free.
@@ -368,6 +367,7 @@ fn reserve_missing_objects(doc: &mut Document) -> Result<()> {
     Ok(())
 }
 
+// Point all references to identical streams (repeated logos, fonts) at the first copy.
 fn merge_duplicate_streams(doc: &mut Document) {
     // merging soft masks can make the images that use them identical, hence the loop
     loop {

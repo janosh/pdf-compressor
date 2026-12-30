@@ -79,6 +79,7 @@ pub fn compress(pdf: &[u8], options: &Options) -> Result<(Vec<u8>, Report)> {
     if options.strip_tags {
         strip_tags(&mut doc);
     }
+    drop_broken_references(&mut doc);
     doc.prune_objects();
     let progress = options.progress;
     // stays readable for tools that scan files for it
@@ -351,6 +352,17 @@ fn repack(stream: &Stream) -> Option<Stream> {
 }
 
 // Point all references to identical streams (repeated logos, fonts) at the first copy.
+// Readers treat references to missing objects as null. Since new objects get the next free
+// numbers, such references could end up pointing at one of them.
+fn drop_broken_references(doc: &mut Document) {
+    let ids: HashSet<_> = doc.objects.keys().copied().collect();
+    doc.traverse_objects(|object| {
+        if object.as_reference().is_ok_and(|id| !ids.contains(&id)) {
+            *object = Object::Null;
+        }
+    });
+}
+
 fn merge_duplicate_streams(doc: &mut Document) {
     // merging soft masks can make the images that use them identical, hence the loop
     loop {
@@ -506,6 +518,27 @@ mod tests {
         for broken in [&b"PDF-1.4"[..], b"%PDF-", b"%PDF-1.4 \nabc", b""] {
             let err = compress(broken, &LOSSLESS).err().unwrap();
             assert!(err.starts_with("can't read PDF"), "{err}");
+        }
+    }
+
+    #[test]
+    fn references_to_missing_objects_never_point_at_new_ones() {
+        let mut doc = load(&tagged_pdf()).unwrap();
+        // the first number after the highest one is taken by this PDF's object table
+        let missing: Vec<Object> = (2..10).map(|idx| (doc.max_id + idx, 0).into()).collect();
+        let page = doc.get_pages()[&1];
+        let page = doc.get_dictionary_mut(page).unwrap();
+        page.set("Annots", missing.clone());
+        page.set("Metadata", missing[0].clone());
+        doc.trailer.set("Info", missing[0].clone());
+        let mut pdf = Vec::new();
+        doc.save_to(&mut pdf).unwrap();
+        let doc = load(&compress(&pdf, &LOSSLESS).unwrap().0).unwrap();
+        let page = doc.get_dictionary(doc.get_pages()[&1]).unwrap();
+        let annotations = page.get(b"Annots").unwrap().as_array().unwrap();
+        assert_eq!(annotations, &vec![Object::Null; 8]);
+        for value in [page.get(b"Metadata"), doc.trailer.get(b"Info")] {
+            assert!(value.is_err() || value.is_ok_and(Object::is_null));
         }
     }
 

@@ -67,7 +67,7 @@ pub fn shrink(doc: &mut Document, mode: ImageMode) -> Skipped {
                     let shown = shown.as_ref().ok_or("on pages that can't be read")?;
                     let shown = shown
                         .get(&id)
-                        .ok_or("also used in annotations, patterns or fonts")?;
+                        .ok_or("can't be resized safely, e.g. because annotations or patterns also use them")?;
                     let done = image.dict.get(DONE.as_bytes()).and_then(Object::as_float);
                     if done.is_ok_and(|done| f64::from(done) <= dpi) {
                         return Err("already recompressed before");

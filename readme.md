@@ -64,7 +64,7 @@ rev = "v0.6.0"
 hooks = [{ id = "pdf-compressor" }]
 ```
 
-It's lossless and replaces files only if they get more than 10% smaller. To also shrink images, use `hooks = [{ id = "pdf-compressor", args = ["--images", "150dpi"] }]`. Images are only recompressed once, so committing a PDF again doesn't lower its quality further. Signed or encrypted PDFs make the hook fail, list them under `exclude`.
+It's lossless and replaces files only if they get more than 10% smaller. To also shrink images, use `hooks = [{ id = "pdf-compressor", args = ["--images", "150dpi", "--"] }]`. Images are only recompressed once, so committing a PDF again doesn't lower its quality further. Signed or encrypted PDFs make the hook fail, list them under `exclude`.
 
 ## How it works
 

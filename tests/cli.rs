@@ -286,6 +286,7 @@ fn images_are_recompressed_only_once_per_quality() {
     assert!(tmp.run(&[&pdf, "--images", "150dpi"]).ok);
     for (mode, is_kept) in [("200dpi", true), ("150dpi", true), ("100dpi", false)] {
         let out = tmp.run(&[&small, "-n", "--images", mode]);
+        assert!(out.ok, "{}", out.stderr);
         let kept = out.stdout.contains("): already recompressed before\n");
         assert_eq!(kept, is_kept, "{}", out.stdout);
     }

@@ -19,7 +19,7 @@ use crate::images::{self, ImageMode, Skipped, dimensions};
 use crate::{jpeg, png, scans};
 
 /// Called with what's being done and how many percent of that are.
-pub type Progress<'a> = &'a (dyn Fn(&str, usize) + Sync);
+pub type Progress<'a> = &'a (dyn Fn(&str, u64) + Sync);
 
 #[derive(Clone, Copy)]
 pub struct Options<'a> {
@@ -230,14 +230,16 @@ pub fn map_streams<T: Send>(
         Some((n_pixels, (id, stream)))
     });
     let streams: Vec<_> = streams.collect();
-    let sizes = streams.iter().map(|(_, (_, stream))| stream.content.len());
-    let total = sizes.sum::<usize>().max(1);
+    let sizes = streams
+        .iter()
+        .map(|(_, (_, stream))| stream.content.len() as u64);
+    let total = sizes.sum::<u64>().max(1);
     let done = Mutex::new(0);
     let work = |(id, stream): (ObjectId, &Stream)| {
         let result = work(id, stream);
         let mut done = done.lock().unwrap_or_else(PoisonError::into_inner);
         let before = *done * 100 / total;
-        *done += stream.content.len();
+        *done += stream.content.len() as u64;
         let after = *done * 100 / total;
         if after > before {
             progress(step, after);

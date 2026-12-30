@@ -131,7 +131,7 @@ fn run(cli: &Cli) -> Result<bool> {
             n_files => format!("[{}/{n_files}] ", idx + 1),
         };
         status(format!("{counter}reading {}", pdf.display()));
-        let progress = |step: &str, percent: usize| {
+        let progress = |step: &str, percent: u64| {
             status(format!("{counter}{step}, {percent}%: {}", pdf.display()));
         };
         let options = pdf::Options {

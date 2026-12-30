@@ -79,7 +79,7 @@ pub fn compress(pdf: &[u8], options: &Options) -> Result<(Vec<u8>, Report)> {
     if options.strip_tags {
         strip_tags(&mut doc);
     }
-    drop_broken_references(&mut doc);
+    reserve_missing_objects(&mut doc)?;
     doc.prune_objects();
     let progress = options.progress;
     // stays readable for tools that scan files for it
@@ -352,15 +352,20 @@ fn repack(stream: &Stream) -> Option<Stream> {
 }
 
 // Point all references to identical streams (repeated logos, fonts) at the first copy.
-// Readers treat references to missing objects as null. Since new objects get the next free
-// numbers, such references could end up pointing at one of them.
-fn drop_broken_references(doc: &mut Document) {
+// References to missing objects count as null, except that readers show a blank page for a missing
+// page. Since new objects get the next free numbers, such references could end up pointing at one
+// of them, so they all get a number that stays free.
+fn reserve_missing_objects(doc: &mut Document) -> Result<()> {
     let ids: HashSet<_> = doc.objects.keys().copied().collect();
+    let missing = doc.try_new_object_id().map_err(|err| err.to_string())?;
     doc.traverse_objects(|object| {
-        if object.as_reference().is_ok_and(|id| !ids.contains(&id)) {
-            *object = Object::Null;
+        if let Object::Reference(id) = object
+            && !ids.contains(id)
+        {
+            *id = missing;
         }
     });
+    Ok(())
 }
 
 fn merge_duplicate_streams(doc: &mut Document) {
@@ -527,18 +532,27 @@ mod tests {
         // the first number after the highest one is taken by this PDF's object table
         let missing: Vec<Object> = (2..10).map(|idx| (doc.max_id + idx, 0).into()).collect();
         let page = doc.get_pages()[&1];
-        let page = doc.get_dictionary_mut(page).unwrap();
-        page.set("Annots", missing.clone());
-        page.set("Metadata", missing[0].clone());
+        let page_tree = doc.catalog().unwrap().get(b"Pages").unwrap();
+        let page_tree = page_tree.as_reference().unwrap();
+        doc.get_dictionary_mut(page)
+            .unwrap()
+            .set("Annots", missing.clone());
+        let kids = vec![page.into(), missing[0].clone()];
+        doc.get_dictionary_mut(page_tree).unwrap().set("Kids", kids);
         doc.trailer.set("Info", missing[0].clone());
         let mut pdf = Vec::new();
         doc.save_to(&mut pdf).unwrap();
         let doc = load(&compress(&pdf, &LOSSLESS).unwrap().0).unwrap();
+        assert_eq!(doc.get_pages().len(), 2, "readers show a blank page");
         let page = doc.get_dictionary(doc.get_pages()[&1]).unwrap();
-        let annotations = page.get(b"Annots").unwrap().as_array().unwrap();
-        assert_eq!(annotations, &vec![Object::Null; 8]);
-        for value in [page.get(b"Metadata"), doc.trailer.get(b"Info")] {
-            assert!(value.is_err() || value.is_ok_and(Object::is_null));
+        let mut references = page.get(b"Annots").unwrap().as_array().unwrap().clone();
+        assert_eq!(references.len(), 8);
+        references.extend([
+            doc.get_pages()[&2].into(),
+            doc.trailer.get(b"Info").unwrap().clone(),
+        ]);
+        for reference in references {
+            assert!(!doc.has_object(reference.as_reference().unwrap()));
         }
     }
 

@@ -51,9 +51,9 @@ All inputs are validated (output paths, stats file type, file existence) before 
 
 ## How it works
 
-Lossless compression repacks all compressed data at the highest level, stores repeated content such as logos and fonts only once and drops data no page refers to.
+Lossless compression repacks all compressed data at the highest level, stores repeated content such as logos and fonts only once and drops data no page refers to. Black-and-white images such as faxes and scans are stored as JBIG2, keeping every pixel. JBIG2's "similar letters" mode, which has made scanners swap digits, is never used.
 
-With `--images`, images shown at a higher resolution than the target are scaled down, then saved as JPEG at the lowest quality that still looks like the scaled image. That's decided per image by comparing small patches in a perceptual color space at two zoom levels, checking for lost detail, shifted colors and noise in smooth areas. The worst patch counts, so one blurred label or washed-out line is enough to reject a quality level. A similar, more tolerant check keeps the resolution higher where scaling down to the target would blur fine text or lines. Black-and-white scans and JPEG 2000 images are never changed.
+With `--images`, images shown at a higher resolution than the target are scaled down, then saved as JPEG at the lowest quality that still looks like the scaled image. That's decided per image by comparing small patches in a perceptual color space at two zoom levels, checking for lost detail, shifted colors and noise in smooth areas. The worst patch counts, so one blurred label or washed-out line is enough to reject a quality level. A similar, more tolerant check keeps the resolution higher where scaling down to the target would blur fine text or lines. Black-and-white images are never scaled down.
 
 Compressed PDFs use features of PDF 1.5, so they no longer conform to PDF/A-1. They also aren't linearized ("optimized for fast web view").
 

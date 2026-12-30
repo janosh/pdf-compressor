@@ -16,6 +16,9 @@ include = ["/src", "/license", "/readme.md"]
 clap = { version = "4", features = ["derive"] }
 fast_image_resize = "6"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+hayro-ccitt = "0.6"
+hayro-jbig2 = { version = "0.5", default-features = false, features = ["std", "simd"] }
+hayro-jpeg2000 = { version = "0.6", default-features = false, features = ["std", "simd"] }
 jpeg-encoder = "0.7"
 lopdf = { version = "0.48", default-features = false, features = ["rayon"] }
 rayon = "1"

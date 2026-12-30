@@ -13,6 +13,7 @@ use rayon::prelude::*;
 
 use crate::Result;
 use crate::images::{self, ImageMode};
+use crate::scans;
 
 pub struct Options<'a> {
     pub images: ImageMode,
@@ -48,6 +49,7 @@ pub fn compress(pdf: &[u8], options: &Options) -> Result<Vec<u8>> {
         strip_tags(&mut doc);
     }
     images::shrink(&mut doc, options.images);
+    scans::shrink(&mut doc);
     doc.objects.par_iter_mut().for_each(|(_, object)| {
         if let Object::Stream(stream) = object {
             repack(stream);

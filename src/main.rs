@@ -3,6 +3,7 @@
 mod files;
 mod images;
 mod pdf;
+mod scans;
 mod visual;
 
 use std::fmt::Display;

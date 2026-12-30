@@ -137,7 +137,7 @@ fn shown_images(doc: &Document) -> HashMap<ObjectId, Shown> {
     walker.shown
 }
 
-fn resolve<'a>(doc: &'a Document, object: Option<&'a Object>) -> Option<&'a Object> {
+pub fn resolve<'a>(doc: &'a Document, object: Option<&'a Object>) -> Option<&'a Object> {
     doc.dereference(object?).ok().map(|(_, object)| object)
 }
 
@@ -266,7 +266,7 @@ impl Walker<'_> {
 
 // === Recompressing one image ===
 
-fn dimensions(image: &Dictionary) -> Option<(usize, usize)> {
+pub fn dimensions(image: &Dictionary) -> Option<(usize, usize)> {
     let side = |key| image.get(key).ok()?.as_i64().ok()?.try_into().ok();
     Some((side(b"Width")?, side(b"Height")?)).filter(|&(width, height)| width > 0 && height > 0)
 }
@@ -426,6 +426,7 @@ fn decode(image: &Stream, channels: usize) -> Option<Pixels> {
         [b"FlateDecode", b"DCTDecode"] if !image.dict.has(b"DecodeParms") => {
             decode_jpeg(&inflate(&image.content)?, channels)?
         }
+        [b"JPXDecode"] => decode_jpeg_2000(&image.content, channels)?,
         _ if matches!(image.dict.get(b"BitsPerComponent"), Ok(Object::Integer(8))) => Pixels {
             width,
             height,
@@ -439,6 +440,25 @@ fn decode(image: &Stream, channels: usize) -> Option<Pixels> {
     let is_complete = (expected..expected + 3).contains(&pixels.data.len());
     pixels.data.truncate(expected);
     (is_complete && (pixels.width, pixels.height) == (width, height)).then_some(pixels)
+}
+
+fn decode_jpeg_2000(jpeg: &[u8], channels: usize) -> Option<Pixels> {
+    let settings = hayro_jpeg2000::DecodeSettings {
+        strict: true,
+        ..Default::default()
+    };
+    let image = hayro_jpeg2000::Image::new(jpeg, &settings).ok()?;
+    let mut context = hayro_jpeg2000::DecoderContext::default();
+    let decoded = image.decode(&mut context).ok()?;
+    if image.original_bit_depth() != 8 {
+        return None;
+    }
+    Some(Pixels {
+        width: image.width() as usize,
+        height: image.height() as usize,
+        channels,
+        data: decoded.data_u8().ok()?,
+    })
 }
 
 fn decode_jpeg(jpeg: &[u8], channels: usize) -> Option<Pixels> {
@@ -774,6 +794,27 @@ mod tests {
             let after = shrunk(&mut doc, id, mode);
             assert_eq!(dimensions(&after.dict), Some((expected, expected / 2)));
         }
+    }
+
+    #[test]
+    fn jpeg_2000_is_decoded() {
+        // 8 x 8 pixels, stored without loss
+        let hex = "ff4fff51002f000000000008000000080000000000000000000000080000000800000000000000000003\
+            070101070101070101ff52000c00000001000004040001ff5c00044040ff90000a0000000000630001ff\
+            93df8080116aa1f0207906f900434f6ddf95f77fdf8078128e2ad0f60adbc0d8deceead57600df816811\
+            507239ca3ba2b87a6d56b083ea047278641a04c65046fcb347574c874e4fba4497c8c4f0f87d28fa520b\
+            a5afffd9";
+        let hex = hex.as_bytes().as_chunks::<2>().0.iter();
+        let hex = hex.map(|byte| u8::from_str_radix(str::from_utf8(byte).unwrap(), 16).unwrap());
+        let dict = dictionary! { "Width" => 8, "Height" => 8, "Filter" => "JPXDecode" };
+        let image = Stream::new(dict, hex.collect());
+        let pixel = |idx: u8| [idx % 8 * 32, idx / 8 * 32, idx % 8 * (idx / 8) * 4];
+        let expected: Vec<u8> = (0..64).flat_map(pixel).collect();
+        assert_eq!(decode(&image, 3).unwrap().data, expected);
+        assert!(
+            decode(&image, 1).is_none(),
+            "colors don't match the color space"
+        );
     }
 
     #[test]

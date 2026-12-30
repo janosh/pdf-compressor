@@ -268,7 +268,10 @@ impl Walker<'_> {
 
 pub fn dimensions(image: &Dictionary) -> Option<(usize, usize)> {
     let side = |key| image.get(key).ok()?.as_i64().ok()?.try_into().ok();
-    Some((side(b"Width")?, side(b"Height")?)).filter(|&(width, height)| width > 0 && height > 0)
+    let (width, height): (usize, usize) = (side(b"Width")?, side(b"Height")?);
+    // the upper limit keeps sizes in bytes from overflowing
+    let is_valid = (1..1 << 30).contains(&width.checked_mul(height)?);
+    is_valid.then_some((width, height))
 }
 
 /// 8-bit pixels with 1 (gray), 3 (RGB) or 4 (CMYK) channels, in the PDF's own color space.
@@ -885,6 +888,7 @@ mod tests {
             (with("BitsPerComponent", 4.into()), content),
             (with("ColorSpace", separation.into()), content),
             (with("Height", 401.into()), content), // too little data
+            (with("Height", i64::MAX.into()), content),
             (with("Filter", "JPXDecode".into()), content),
             (
                 image(&pixels, "DeviceRGB"),

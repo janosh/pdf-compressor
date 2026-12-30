@@ -46,11 +46,8 @@ fn decode(doc: &Document, image: &Stream) -> Option<Bitmap> {
         return None;
     }
     // blank pages take a few bytes at any size, so limit the memory they need
-    let (width, height) = dimensions(dict).filter(|(width, height)| {
-        width
-            .checked_mul(*height)
-            .is_some_and(|size| size <= 150_000_000)
-    })?;
+    let (width, height) =
+        dimensions(dict).filter(|(width, height)| width * height <= 150_000_000)?;
     let first = |key| match resolve(doc, dict.get(key).ok())? {
         Object::Array(items) if items.len() == 1 => resolve(doc, items.first()),
         Object::Array(_) => None,

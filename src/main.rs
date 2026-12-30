@@ -177,8 +177,8 @@ fn report_line(stat: &FileStats, goal: Goal) -> String {
     let saved = human_size(stat.reduction().unsigned_abs());
     let mut smaller = format!("{sizes}, {saved} = {pct:.0}% smaller");
     if goal.max_size.is_some()
-        && let Some((_, mode)) = &stat.compressed
-        && let Some(mode) = mode.to_possible_value()
+        && let Some(report) = &stat.report
+        && let Some(mode) = report.images.to_possible_value()
     {
         smaller = format!("{smaller} with --images {}", mode.get_name());
     }
@@ -199,10 +199,10 @@ fn report_line(stat: &FileStats, goal: Goal) -> String {
 
 /// What takes up space in a PDF before and after compressing it, and why images stayed the same.
 fn details(stat: &FileStats) -> String {
-    let Some((compressed, _)) = &stat.compressed else {
+    let Some(report) = &stat.report else {
         return String::new();
     };
-    let (before, after) = (&compressed.before, &compressed.after);
+    let (before, after) = (&report.before, &report.after);
     let rest = |size: u64, parts: &pdf::Usage| {
         size.saturating_sub(parts.images + parts.fonts + parts.graphics)
     };
@@ -222,7 +222,7 @@ fn details(stat: &FileStats) -> String {
             writeln!(out, "  {name:<18}{before:>8} -> {after}").expect("writing to a String");
         }
     }
-    let mut skipped: Vec<_> = compressed.skipped.iter().collect();
+    let mut skipped: Vec<_> = report.skipped.iter().collect();
     skipped.sort_by_key(|(_, (_, size))| std::cmp::Reverse(*size));
     for (reason, (count, size)) in skipped {
         let (images, size) = match count {

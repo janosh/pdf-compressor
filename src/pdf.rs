@@ -23,8 +23,10 @@ pub struct Options<'a> {
     pub password: Option<&'a str>,
 }
 
-pub struct Compressed {
-    pub bytes: Vec<u8>,
+/// What compressing a PDF changed.
+pub struct Report {
+    /// How images were treated.
+    pub images: ImageMode,
     pub before: Usage,
     pub after: Usage,
     pub skipped: Skipped,
@@ -39,8 +41,8 @@ pub struct Usage {
     pub graphics: u64,
 }
 
-/// Compress a PDF held in memory. The result may be larger, the caller compares sizes.
-pub fn compress(pdf: &[u8], options: &Options) -> Result<Compressed> {
+/// Compress a PDF held in memory into the returned bytes. The result may be larger, the caller compares sizes.
+pub fn compress(pdf: &[u8], options: &Options) -> Result<(Vec<u8>, Report)> {
     // Lenient parsing skips objects it can't read, which would silently lose content
     let load = LoadOptions {
         password: options.password.map(str::to_owned),
@@ -92,12 +94,13 @@ pub fn compress(pdf: &[u8], options: &Options) -> Result<Compressed> {
     doc.save_with_options(&mut bytes, save)
         .map_err(|err| format!("can't write PDF: {err}"))?;
     deflate_object_table(&mut bytes);
-    Ok(Compressed {
-        bytes,
+    let report = Report {
+        images: options.images,
         before,
         after,
         skipped,
-    })
+    };
+    Ok((bytes, report))
 }
 
 fn usage(doc: &Document) -> Usage {
@@ -370,7 +373,7 @@ mod tests {
     #[test]
     fn lossless_mode_keeps_pixels_and_drops_duplicates() {
         let pdf = tagged_pdf();
-        let small = compress(&pdf, &LOSSLESS).unwrap().bytes;
+        let small = compress(&pdf, &LOSSLESS).unwrap().0;
         assert!(
             small.len() < pdf.len() / 2,
             "{} -> {}",
@@ -414,7 +417,7 @@ mod tests {
                 },
             )
             .unwrap();
-            let doc = load(&small.bytes).unwrap();
+            let doc = load(&small.0).unwrap();
             let page = doc.get_dictionary(doc.get_pages()[&1]).unwrap();
             assert_eq!(page.has(b"StructParents"), !strip_tags);
             for key in ["StructTreeRoot", "MarkInfo"] {
@@ -527,7 +530,7 @@ mod tests {
         }
         let mut pdf = Vec::new();
         doc.save_to(&mut pdf).unwrap();
-        let doc = load(&compress(&pdf, &LOSSLESS).unwrap().bytes).unwrap();
+        let doc = load(&compress(&pdf, &LOSSLESS).unwrap().0).unwrap();
         let mut streams = doc.objects.values().filter_map(|obj| obj.as_stream().ok());
         let scan = streams.find(|stream| is_scan(stream)).unwrap();
         assert_eq!(scan.filters().unwrap(), [b"FlateDecode"]);
@@ -547,7 +550,7 @@ mod tests {
         doc.reference_table.cross_reference_type = XrefType::CrossReferenceTable;
         let mut pdf = Vec::new();
         doc.save_to(&mut pdf).unwrap();
-        let small = compress(&pdf, &LOSSLESS).unwrap().bytes;
+        let small = compress(&pdf, &LOSSLESS).unwrap().0;
         // the objects take about 25 kB, an uncompressed table would add 21 kB
         assert!(small.len() < 30_000, "{}", small.len());
         // lopdf repairs a table that lacks its root or has two settings, other readers don't
@@ -664,7 +667,7 @@ mod tests {
     #[test]
     fn images_get_the_smallest_lossless_encoding() {
         let small = compress(&varied_pdf(), &LOSSLESS).unwrap();
-        let doc = load(&small.bytes).unwrap();
+        let doc = load(&small.0).unwrap();
         let images = doc.objects.values().filter_map(|object| {
             let image = object.as_stream().ok()?;
             image.dict.has(b"Width").then_some(image)
@@ -727,7 +730,7 @@ mod tests {
                     panic!("run {run} with {images:?} crashed, see {}", file.display());
                 };
                 result.is_ok_and(|small| {
-                    let small = load(&small.bytes).unwrap_or_else(|err| panic!("run {run}: {err}"));
+                    let small = load(&small.0).unwrap_or_else(|err| panic!("run {run}: {err}"));
                     assert_eq!(small.get_pages().len(), 1, "run {run}");
                     true
                 })

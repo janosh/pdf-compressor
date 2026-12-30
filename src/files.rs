@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use clap::ValueEnum;
 
 use crate::images::ImageMode;
-use crate::pdf::Compressed;
+use crate::pdf::Report;
 use crate::{Result, io_err, pdf};
 
 /// Suffix appended to compressed file names unless `--suffix` overrides it.
@@ -54,8 +54,8 @@ pub struct FileStats {
     pub original_size: u64,
     pub compressed_size: u64,
     pub action: Action,
-    /// The result and how it treats images. None if compressing failed.
-    pub compressed: Option<(Compressed, ImageMode)>,
+    /// None if compressing failed.
+    pub report: Option<Report>,
 }
 
 impl FileStats {
@@ -192,14 +192,14 @@ pub fn compress(pdf: &Path, dest: &Path, options: &pdf::Options, goal: Goal) -> 
         original_size: 0,
         compressed_size: 0,
         action: Action::KeptOriginal,
-        compressed: None,
+        report: None,
     };
     let result = fs::read(pdf).map_err(io_err(pdf)).and_then(|original| {
         stat.original_size = original.len() as u64;
         stat.compressed_size = stat.original_size;
-        let (compressed, mode) = compress_to(goal.max_size, &original, options)?;
-        stat.compressed_size = compressed.bytes.len() as u64;
-        let (compressed, _) = stat.compressed.insert((compressed, mode));
+        let (bytes, report) = compress_to(goal.max_size, &original, options)?;
+        stat.compressed_size = bytes.len() as u64;
+        stat.report = Some(report);
         let is_too_large = |size| goal.max_size.is_some_and(|max_size| size > max_size);
         if is_too_large(stat.compressed_size.min(stat.original_size)) {
             return Err("that's as small as it gets, still above --max-size".to_owned());
@@ -213,12 +213,10 @@ pub fn compress(pdf: &Path, dest: &Path, options: &pdf::Options, goal: Goal) -> 
         if worth_keeping(stat.original_size, stat.compressed_size, min_pct) {
             stat.action = Action::WouldSave;
             if !goal.dry_run {
-                place(pdf, dest, &compressed.bytes, move_to_trash)?;
+                place(pdf, dest, &bytes, move_to_trash)?;
                 stat.action = Action::Saved(dest.to_path_buf());
             }
         }
-        // only sizes are needed from here on, and there may be many files
-        compressed.bytes = Vec::new();
         Ok(())
     });
     if let Err(err) = result {
@@ -233,10 +231,10 @@ fn compress_to(
     max_size: Option<u64>,
     original: &[u8],
     options: &pdf::Options,
-) -> Result<(Compressed, ImageMode)> {
+) -> Result<(Vec<u8>, Report)> {
     let compress = |images| {
         let options = pdf::Options { images, ..*options };
-        survive(|| pdf::compress(original, &options)).map(|compressed| (compressed, images))
+        survive(|| pdf::compress(original, &options))
     };
     let Some(max_size) = max_size else {
         return compress(options.images);
@@ -247,7 +245,7 @@ fn compress_to(
     for &images in others {
         let result = compress(images)?;
         // originals are kept if they are smaller
-        let size = result.0.bytes.len().min(original.len());
+        let size = result.0.len().min(original.len());
         if size as u64 <= max_size {
             return Ok(result);
         }
@@ -392,7 +390,7 @@ mod tests {
             original_size,
             compressed_size,
             action: Action::KeptOriginal,
-            compressed: None,
+            report: None,
         }
     }
 

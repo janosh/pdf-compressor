@@ -16,7 +16,7 @@ use rayon::prelude::*;
 
 use crate::Result;
 use crate::images::{self, ImageMode, Skipped, dimensions};
-use crate::{jpeg, png, scans};
+use crate::{fonts, jpeg, png, scans};
 
 /// Called with what's being done and how many percent of that are.
 pub type Progress<'a> = &'a (dyn Fn(&str, u64) + Sync);
@@ -56,7 +56,11 @@ pub fn compress(pdf: &[u8], options: &Options) -> Result<(Vec<u8>, Report)> {
         strict: true,
         ..Default::default()
     };
-    let mut doc = Document::load_mem_with_options(pdf, load)
+    let mut doc = Document::load_mem_with_options(pdf, load.clone())
+        .or_else(|err| match tidy_header(pdf) {
+            Some(pdf) => Document::load_mem_with_options(&pdf, load).map_err(|_| err),
+            None => Err(err),
+        })
         .map_err(|err| format!("can't read PDF: {err}"))?;
     if doc.is_encrypted() || (doc.was_encrypted() && options.password.is_none()) {
         return Err(
@@ -77,17 +81,19 @@ pub fn compress(pdf: &[u8], options: &Options) -> Result<(Vec<u8>, Report)> {
     }
     doc.prune_objects();
     let progress = options.progress;
-    let repacked = map_streams(
-        &doc,
-        "repacking",
-        progress,
-        |_| true,
-        |id, stream| Some((id, Object::Stream(repack(stream)?))),
-    );
+    // stays readable for tools that scan files for it
+    let about = doc.catalog().and_then(|catalog| catalog.get(b"Metadata"));
+    let about = about.and_then(Object::as_reference).ok();
+    let repack = |id, stream: &Stream| {
+        let new = (Some(id) != about).then(|| repack(stream))??;
+        Some((id, Object::Stream(new)))
+    };
+    let repacked = map_streams(&doc, "repacking", progress, |_| true, repack);
     doc.objects.extend(repacked);
     // these have to beat repacked data
     let skipped = images::shrink(&mut doc, options.images, progress);
     scans::shrink(&mut doc, progress);
+    fonts::shrink(&mut doc, progress);
     merge_duplicate_streams(&mut doc);
     doc.prune_objects(); // e.g. palettes of images that are now JPEGs
     let after = usage(&doc);
@@ -112,6 +118,16 @@ pub fn compress(pdf: &[u8], options: &Options) -> Result<(Vec<u8>, Report)> {
         skipped,
     };
     Ok((bytes, report))
+}
+
+// Some programs write a space after the PDF version, which lopdf doesn't accept in strict mode.
+// None if there is none. Objects have to keep their positions.
+fn tidy_header(pdf: &[u8]) -> Option<Vec<u8>> {
+    let line_len = pdf.iter().position(|byte| b"\r\n".contains(byte))?;
+    let version_len = pdf[..line_len].iter().position(|byte| *byte == b' ')?;
+    let mut pdf = pdf.to_vec();
+    pdf[version_len..line_len].fill(b'\n');
+    Some(pdf)
 }
 
 fn usage(doc: &Document) -> Usage {
@@ -299,10 +315,6 @@ pub fn inflate(data: &[u8]) -> Option<Vec<u8>> {
 
 // The same stream in fewer bytes. None if it wouldn't shrink or is damaged.
 fn repack(stream: &Stream) -> Option<Stream> {
-    // XMP metadata stays readable for tools that scan files for it
-    if stream.dict.has_type(b"Metadata") {
-        return None;
-    }
     let has_settings = stream.dict.has(b"DecodeParms");
     let filters = stream.filters().unwrap_or_default();
     let has_filter = stream.dict.has(b"Filter");
@@ -477,6 +489,53 @@ mod tests {
     }
 
     #[test]
+    fn harmless_flaws_before_the_first_object_are_accepted() {
+        let pdf = tagged_pdf();
+        let expected = compress(&pdf, &LOSSLESS).unwrap().0;
+        let bom = [b"\xef\xbb\xbf", &pdf[..]].concat();
+        assert_eq!(compress(&bom, &LOSSLESS).unwrap().0, expected);
+        // the comment after the version can give a byte to the space
+        assert!(pdf.starts_with(b"%PDF-1.5\n%"));
+        let mut spaced = pdf.clone();
+        spaced[8..11].copy_from_slice(b" \n%");
+        assert!(
+            load(&spaced).is_err(),
+            "lopdf reads it, tidy_header isn't needed anymore"
+        );
+        assert_eq!(compress(&spaced, &LOSSLESS).unwrap().0, expected);
+        for broken in [&b"PDF-1.4"[..], b"%PDF-", b"%PDF-1.4 \nabc", b""] {
+            let err = compress(broken, &LOSSLESS).err().unwrap();
+            assert!(err.starts_with("can't read PDF"), "{err}");
+        }
+    }
+
+    #[test]
+    fn only_metadata_of_the_whole_pdf_stays_readable() {
+        let mut doc = load(&tagged_pdf()).unwrap();
+        let mut add = |text: &str| {
+            let dict = dictionary! { "Type" => "Metadata", "Subtype" => "XML" };
+            doc.add_object(Stream::new(dict, text.repeat(100).into_bytes()))
+        };
+        let (about_pdf, about_image) = (add("about the PDF "), add("about an image "));
+        doc.catalog_mut().unwrap().set("Metadata", about_pdf);
+        let page = doc.get_pages()[&1];
+        doc.get_dictionary_mut(page)
+            .unwrap()
+            .set("Metadata", about_image);
+        let mut pdf = Vec::new();
+        doc.save_to(&mut pdf).unwrap();
+        let small = compress(&pdf, &LOSSLESS).unwrap().0;
+        let contains = |text: &[u8]| small.windows(text.len()).any(|part| part == text);
+        assert!(contains(b"about the PDF"));
+        assert!(!contains(b"about an image"));
+        let doc = load(&small).unwrap();
+        let page = doc.get_dictionary(doc.get_pages()[&1]).unwrap();
+        let about = page.get(b"Metadata").unwrap().as_reference().unwrap();
+        let about = doc.get_object(about).unwrap().as_stream().unwrap();
+        assert!(unpack(about).unwrap().starts_with(b"about an image"));
+    }
+
+    #[test]
     fn tags_are_only_stripped_on_request() {
         for strip_tags in [false, true] {
             let small = compress(
@@ -638,6 +697,24 @@ mod tests {
         }
     }
 
+    // A font that readers have to provide and an embedded one.
+    fn fonts(doc: &mut Document) -> Dictionary {
+        let font =
+            dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" };
+        let file = crate::fonts::tests::type_1_font();
+        let file = Stream::new(dictionary! { "Length1" => 1 }, file);
+        let descriptor = dictionary! {
+            "Type" => "FontDescriptor", "FontName" => "Test", "Flags" => 4,
+            "FontFile" => doc.add_object(file),
+        };
+        let embedded = dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Test", "FirstChar" => 65,
+            "LastChar" => 66, "Widths" => vec![700.into(), 500.into()],
+            "FontDescriptor" => doc.add_object(descriptor),
+        };
+        dictionary! { "T" => font, "E" => embedded }
+    }
+
     // A page with text, lines and every kind of image in a row, drawn at 480 and again at 240 dpi.
     // Uncompressed where possible so damage reaches everything.
     fn varied_pdf() -> Vec<u8> {
@@ -719,15 +796,15 @@ mod tests {
         };
         let form = Stream::new(form, content.clone().into_bytes());
         xobjects.set("F", doc.add_object(form));
-        content += " /F Do 0 0 1 RG 2 38 m 140 44 l S BT /T 12 Tf 4 48 Td (Some text) Tj ET";
+        content += " /F Do 0 0 1 RG 2 38 m 140 44 l S BT /T 12 Tf 4 48 Td (Some text) Tj \
+            /E 12 Tf 60 0 Td (ABA) Tj ET";
         let content = doc.add_object(Stream::new(dictionary! {}, content.into_bytes()));
-        let font =
-            dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" };
+        let fonts = fonts(&mut doc);
         let pages = doc.new_object_id();
         let page = doc.add_object(dictionary! {
             "Type" => "Page", "Parent" => pages, "Contents" => content,
             "Resources" => dictionary! {
-                "XObject" => xobjects, "Font" => dictionary! { "T" => font },
+                "XObject" => xobjects, "Font" => fonts,
             },
             "MediaBox" => vec![0.into(), 0.into(), 144.into(), 62.into()],
         });
@@ -812,12 +889,22 @@ mod tests {
         }
         for &images in ImageMode::value_variants() {
             let options = Options { images, ..LOSSLESS };
-            let after = render(compress(&pdf, &options).unwrap().0);
+            let small = compress(&pdf, &options).unwrap().0;
+            let has_cff = |object: &Object| {
+                let dict = object.as_dict();
+                dict.is_ok_and(|dict| dict.has(b"FontFile3") && !dict.has(b"FontFile"))
+            };
+            assert!(load(&small).unwrap().objects.values().any(has_cff));
+            let after = render(small);
             assert_eq!(after.len(), before.len());
             let diffs = before.iter().zip(&after).map(|(a, b)| a.abs_diff(*b));
             let diff = diffs.map(f64::from).sum::<f64>() / before.len() as f64;
-            // most images are mere noise, which gets blurred
-            let limit = if images == ImageMode::Keep { 0.0 } else { 9.0 };
+            if images == ImageMode::Keep {
+                assert!(before[100 * row_len..] == after[100 * row_len..]);
+            }
+            // most images are mere noise, which gets blurred. Text differs a bit since this
+            // renderer aligns the embedded font with pixels only once it's converted.
+            let limit = if images == ImageMode::Keep { 0.02 } else { 9.0 };
             assert!(diff <= limit, "{images:?} changes values by {diff}");
         }
     }
@@ -846,6 +933,7 @@ mod tests {
             "repacking",
             "recompressing images at 150 dpi",
             "repacking scans",
+            "repacking fonts",
         ];
         assert_eq!(names.collect::<Vec<_>>(), expected);
         for step in steps {

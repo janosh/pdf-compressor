@@ -47,7 +47,7 @@ hooks = [
 repo = "https://github.com/codespell-project/codespell"
 rev = "v2.4.3"
 hooks = [
-  { id = "codespell", stages = ["pre-commit", "commit-msg"], args = ["--check-filenames"] },
+  { id = "codespell", stages = ["pre-commit", "commit-msg"], args = ["--check-filenames", "--ignore-words-list=flate,parms"] },
 ]
 
 [[tool.prek.repos]]
@@ -56,3 +56,7 @@ rev = "v1.53.0"
 hooks = [
   { id = "typos" },
 ]
+
+[tool.typos.default.extend-words] # PDF keywords /FlateDecode and /DecodeParms
+flate = "flate"
+parms = "parms"

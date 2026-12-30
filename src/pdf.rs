@@ -226,7 +226,9 @@ pub fn map_streams<T: Send>(
 ) -> Vec<T> {
     let streams = doc.objects.iter().filter_map(|(&id, object)| {
         let stream = object.as_stream().ok().filter(|stream| is_wanted(stream))?;
-        let n_pixels = dimensions(&stream.dict).map_or(0, |(width, height)| width * height);
+        // other streams need roughly as much memory per compressed byte as images do per pixel
+        let size = dimensions(&stream.dict);
+        let n_pixels = size.map_or(stream.content.len(), |(width, height)| width * height);
         Some((n_pixels, (id, stream)))
     });
     let streams: Vec<_> = streams.collect();

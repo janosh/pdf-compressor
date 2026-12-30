@@ -57,10 +57,9 @@ pub fn compress(pdf: &[u8], options: &Options) -> Result<Vec<u8>> {
     });
     merge_duplicate_streams(&mut doc);
     doc.prune_objects();
-    for key in ["Length", "DecodeParms"] {
-        // stray entries would mix with those of the object table, which shares its dictionary
-        doc.trailer.remove(key.as_bytes());
-    }
+    // stray entries would mix with those of the object table, which shares its dictionary
+    doc.trailer.remove(b"Length");
+    doc.trailer.remove(b"DecodeParms");
 
     let mut out = Vec::new();
     let save = SaveOptions::builder()
@@ -156,7 +155,7 @@ pub fn unpack(stream: &Stream) -> Option<Vec<u8>> {
     if settings.into_iter().flatten().any(has_reference) {
         return None;
     }
-    stream.decompressed_content_with_limit(MAX_SIZE).ok()
+    stream.get_plain_content_with_limit(MAX_SIZE).ok()
 }
 
 pub fn inflate(data: &[u8]) -> Option<Vec<u8>> {
@@ -405,6 +404,8 @@ mod tests {
         };
         let predictor = || dictionary! { "Predictor" => 15, "Columns" => 3 };
         assert_eq!(unpack(&stream(predictor().into())).unwrap(), b"abcdef");
+        let unfiltered = Stream::new(dictionary! { "Filter" => vec![] }, b"abc".to_vec());
+        assert_eq!(unpack(&unfiltered).unwrap(), b"abc");
         let mut nested = predictor();
         nested.set("Columns", (7, 0));
         for parms in [

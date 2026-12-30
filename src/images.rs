@@ -186,15 +186,16 @@ impl Walker<'_> {
                     let stream = doc.get_object(id).ok()?.as_stream().ok()?;
                     match stream.dict.get(b"Subtype").and_then(Object::as_name) {
                         Ok(b"Image") => {
-                            let mask = soft_mask(doc, id);
-                            // /Matte ties the mask's pixels to the image's
-                            if mask.is_some_and(|(_, mask)| mask.has(b"Matte")) {
-                                continue;
+                            if let Some((mask_id, mask)) = soft_mask(doc, id) {
+                                let shown = self.record(mask_id, mask, ctm)?;
+                                shown.is_mask = true;
+                                if mask.has(b"Matte") {
+                                    // ties the mask's pixels to the image's, so keep both
+                                    shown.inch_per_px = f64::INFINITY;
+                                    continue;
+                                }
                             }
                             self.record(id, &stream.dict, ctm)?;
-                            if let Some((mask_id, mask)) = mask {
-                                self.record(mask_id, mask, ctm)?.is_mask = true;
-                            }
                         }
                         Ok(b"Form") => {
                             // forms that draw each other can take forever
@@ -290,20 +291,17 @@ pub enum Colors<'a> {
 }
 
 pub fn colors<'a>(doc: &'a Document, space: &'a Object) -> Option<Colors<'a>> {
-    let parts = resolve(doc, Some(space))?
-        .as_array()
-        .map_or(&[][..], |parts| parts);
-    let kind = resolve(doc, parts.first()).and_then(|kind| kind.as_name().ok());
-    if kind != Some(b"Indexed") {
-        return channels(doc, space).map(Colors::Direct);
+    if let Ok([kind, base, _, palette]) = resolve(doc, Some(space))?.as_array().map(Vec::as_slice)
+        && matches!(resolve(doc, Some(kind))?.as_name(), Ok(b"Indexed"))
+    {
+        let palette = match resolve(doc, Some(palette))? {
+            Object::String(bytes, _) => bytes.clone(),
+            Object::Stream(stream) => unpack(stream)?,
+            _ => return None,
+        };
+        return Some(Colors::Palette(base, channels(doc, base)?, palette));
     }
-    let base = parts.get(1)?;
-    let palette = match resolve(doc, parts.get(3))? {
-        Object::String(bytes, _) => bytes.clone(),
-        Object::Stream(stream) => unpack(stream)?,
-        _ => return None,
-    };
-    Some(Colors::Palette(base, channels(doc, base)?, palette))
+    channels(doc, space).map(Colors::Direct)
 }
 
 // How many channels a color space without a palette has.
@@ -437,19 +435,16 @@ fn decode(image: &Stream, channels: usize) -> Option<Pixels> {
             decode_jpeg(&inflate(&image.content)?, channels)?
         }
         [b"JPXDecode"] => decode_jpeg_2000(&image.content, channels)?,
-        _ if matches!(image.dict.get(b"BitsPerComponent"), Ok(Object::Integer(8))) => Pixels {
-            width,
-            height,
-            channels,
-            data: {
-                let mut data = unpack(image)?;
-                // some writers end the data with a line break
-                if data.len() < expected + 3 {
-                    data.truncate(expected);
-                }
-                data
-            },
-        },
+        _ if matches!(image.dict.get(b"BitsPerComponent"), Ok(Object::Integer(8))) => {
+            let mut data = unpack(image)?;
+            data.truncate(expected); // PDF readers ignore extra data, too
+            Pixels {
+                width,
+                height,
+                channels,
+                data,
+            }
+        }
         _ => return None,
     };
     let is_complete = pixels.data.len() == expected;
@@ -507,7 +502,7 @@ fn decode_jpeg(jpeg: &[u8], channels: usize) -> Option<Pixels> {
 fn lower_resolution(pixels: Pixels, mut scale: f64, limits: &Limits) -> Option<Pixels> {
     while scale < 0.8 {
         // seen at 1.5 times the target resolution, i.e. zoomed in, but not down to the grain
-        let view = resize_by(&pixels, (1.5 * scale).min(0.5))?;
+        let view = resize_by(&pixels, (1.5 * scale).min(0.75))?;
         let smaller = resize_by(&pixels, scale)?;
         let enlarged = resize(&smaller, view.width, view.height)?;
         if visual::looks_same(&view, &enlarged, &limits.for_resizing()) {
@@ -622,7 +617,7 @@ mod tests {
             "Subtype" => "Image", "ColorSpace" => space,
             "Width" => pixels.width as i64, "Height" => pixels.height as i64, "BitsPerComponent" => 8,
         };
-        Stream::new(dict, pixels.data.clone())
+        Stream::new(dict, [&pixels.data[..], b"\r\nextra"].concat())
     }
 
     // Shows XObjects /A, /B, ... as `content` says. Returns the document and their IDs.
@@ -764,6 +759,17 @@ mod tests {
             let mask = shrunk(&mut doc, mask, ImageMode::Dpi150);
             assert_eq!(dimensions(&mask.dict), Some((600, 300)), "{content}");
         }
+        // also drawn as an image, but tied to the pixels of the one it masks
+        let mut mask = image(&picture(800, 400, 1), "DeviceGray");
+        mask.dict.set("Matte", vec![0.into(); 3]);
+        let color = image(&picture(800, 400, 3), "DeviceRGB");
+        let content = "144 0 0 72 0 0 cm /A Do /B Do";
+        let (mut doc, [id, mask_id]) = page([color, mask.clone()], content);
+        let color = doc.get_object_mut(id).unwrap().as_stream_mut().unwrap();
+        color.dict.set("SMask", mask_id);
+        let color = color.clone();
+        assert_eq!(shrunk(&mut doc, id, ImageMode::Dpi150), color);
+        assert_eq!(*doc.get_object(mask_id).unwrap(), mask.into());
     }
 
     #[test]
@@ -793,18 +799,21 @@ mod tests {
 
     #[test]
     fn resolution_stays_high_enough_for_hairlines() {
-        // 1 px lines at 600 dpi
+        // with lines 1 px wide
         let mut pixels = picture(1200, 600, 1);
         for (idx, value) in pixels.data.iter_mut().enumerate() {
             let is_line = (idx % 1200).is_multiple_of(40) || (idx / 1200).is_multiple_of(40);
             *value = if is_line { 120 } else { 255 };
         }
         let photo = picture(1200, 600, 1);
-        for (pixels, mode, expected) in [
-            (&photo, ImageMode::Dpi200, 400),
-            (&pixels, ImageMode::Dpi200, 600),
+        let (dpi_600, dpi_300) = ("144 0 0 72 0 0 cm /A Do", "288 0 0 144 0 0 cm /A Do");
+        for (pixels, content, mode, expected) in [
+            (&photo, dpi_600, ImageMode::Dpi200, 400),
+            (&pixels, dpi_600, ImageMode::Dpi200, 900),
+            (&photo, dpi_300, ImageMode::Dpi150, 600),
+            (&pixels, dpi_300, ImageMode::Dpi150, 900),
         ] {
-            let (mut doc, [id]) = page([image(pixels, "DeviceGray")], "144 0 0 72 0 0 cm /A Do");
+            let (mut doc, [id]) = page([image(pixels, "DeviceGray")], content);
             let after = shrunk(&mut doc, id, mode);
             assert_eq!(dimensions(&after.dict), Some((expected, expected / 2)));
         }

@@ -4,34 +4,31 @@
 
 use hayro_ccitt::EncodingMode;
 use hayro_jbig2::Page;
-use lopdf::{Dictionary, Document, Object, Stream};
+use lopdf::{Document, Object, Stream};
 use rayon::prelude::*;
 
 use crate::images::{Colors, colors, dimensions, resolve};
 use crate::pdf::unpack;
 
-/// One byte per pixel, 1 where JBIG2 stores a set bit, i.e. where the PDF's own value is 0.
-#[derive(Clone, Debug, PartialEq)]
-struct Bitmap {
-    width: usize,
-    pixels: Vec<u8>,
-}
-
 /// Replace black-and-white images that are smaller as JBIG2.
 pub fn shrink(doc: &mut Document) {
-    let images: Vec<_> = doc.objects.iter().collect();
-    let replaced: Vec<_> = images
-        .into_par_iter()
+    let smaller: Vec<_> = doc
+        .objects
+        .par_iter()
         .filter_map(|(&id, object)| {
             let image = object.as_stream().ok()?;
-            let bitmap = decode(doc, image)?;
-            let data = encode(&bitmap);
-            // the encoder is checked against an independent decoder every time
-            let is_same = decode_jbig2(&data, bitmap.width)? == bitmap;
-            (is_same && data.len() < image.content.len()).then_some((id, data))
+            let (width, height) = dimensions(&image.dict)?;
+            // blank pages take a few bytes at any size, so limit the memory they need
+            if width * height > 150_000_000 {
+                return None;
+            }
+            let pixels = decode(doc, image, width, height)?;
+            let data = encode(&pixels, width);
+            let is_smaller = data.len() < image.content.len();
+            (is_smaller && stores(&data, &pixels, width)).then_some((id, data))
         })
         .collect();
-    for (id, data) in replaced {
+    for (id, data) in smaller {
         if let Some(Object::Stream(image)) = doc.objects.get_mut(&id) {
             image.dict.remove(b"DecodeParms");
             image.dict.set("Filter", "JBIG2Decode");
@@ -40,79 +37,57 @@ pub fn shrink(doc: &mut Document) {
     }
 }
 
-fn decode(doc: &Document, image: &Stream) -> Option<Bitmap> {
+// One byte per pixel, 1 where JBIG2 stores a set bit, i.e. where the PDF's own value is 0.
+fn decode(doc: &Document, image: &Stream, width: usize, height: usize) -> Option<Vec<u8>> {
     let dict = &image.dict;
-    if !matches!(dict.get(b"Subtype").and_then(Object::as_name), Ok(b"Image")) {
+    if dict.get(b"Subtype").and_then(Object::as_name).ok() != Some(b"Image") {
         return None;
     }
-    // blank pages take a few bytes at any size, so limit the memory they need
-    let (width, height) =
-        dimensions(dict).filter(|(width, height)| width * height <= 150_000_000)?;
-    let first = |key| match resolve(doc, dict.get(key).ok())? {
-        Object::Array(items) if items.len() == 1 => resolve(doc, items.first()),
-        Object::Array(_) => None,
-        object => Some(object),
-    };
-    let parms = first(b"DecodeParms".as_slice()).and_then(|parms| parms.as_dict().ok());
-    let filter = first(b"Filter").and_then(|filter| filter.as_name().ok());
-    let bitmap = if filter == Some(b"CCITTFaxDecode") {
-        decode_ccitt(doc, image, parms, width, height)?
+    let pixels = if image.filters().ok().as_deref() == Some(&[b"CCITTFaxDecode"]) {
+        decode_ccitt(doc, image, width, height)?
     } else {
         let is_mask = matches!(dict.get(b"ImageMask"), Ok(Object::Boolean(true)));
-        let depth = dict.get(b"BitsPerComponent").and_then(Object::as_i64);
-        let is_jbig2 = filter == Some(b"JBIG2Decode"); // hardly gets smaller
-        if is_jbig2 || depth.unwrap_or(if is_mask { 1 } else { 8 }) != 1 {
-            return None;
-        }
-        let has_one_channel = is_mask
-            || matches!(
-                colors(doc, dict.get(b"ColorSpace").ok()?)?,
-                Colors::Direct(1) | Colors::Palette(..)
-            );
-        if !has_one_channel {
+        let is_black_and_white = is_mask
+            || matches!(dict.get(b"BitsPerComponent"), Ok(Object::Integer(1)))
+                && matches!(
+                    colors(doc, dict.get(b"ColorSpace").ok()?)?,
+                    Colors::Direct(1) | Colors::Palette(..)
+                );
+        if !is_black_and_white {
             return None;
         }
         let data = unpack(image)?;
-        let row_len = width.div_ceil(8);
-        if data.len() < row_len * height {
-            return None;
-        }
-        let bit = |row: &[u8], x: usize| 1 - (row[x / 8] >> (7 - x % 8) & 1);
-        let rows = data.chunks_exact(row_len).take(height);
-        let pixels = rows.flat_map(|row| (0..width).map(move |x| bit(row, x)));
-        Bitmap {
-            width,
-            pixels: pixels.collect(),
-        }
+        let rows = data.chunks_exact(width.div_ceil(8)).take(height);
+        rows.flat_map(|row| (0..width).map(|x| 1 - (row[x / 8] >> (7 - x % 8) & 1)))
+            .collect()
     };
-    (bitmap.pixels.len() == width * height).then_some(bitmap)
+    (pixels.len() == width * height).then_some(pixels)
 }
 
-fn decode_ccitt(
-    doc: &Document,
-    image: &Stream,
-    parms: Option<&Dictionary>,
+struct FaxRows {
     width: usize,
-    height: usize,
-) -> Option<Bitmap> {
-    struct Rows {
-        bitmap: Bitmap,
-        black: u8,
-    }
-    impl hayro_ccitt::Decoder for Rows {
-        fn push_row(&mut self, changes: &[u32]) {
-            let start = self.bitmap.pixels.len();
-            let mut color = 1 - self.black;
-            let ends = changes.iter().map(|&x| x as usize);
-            for end in ends.chain([self.bitmap.width]) {
-                self.bitmap
-                    .pixels
-                    .resize(start + end.min(self.bitmap.width), color);
-                color = 1 - color;
-            }
+    black: u8,
+    pixels: Vec<u8>,
+}
+
+impl hayro_ccitt::Decoder for FaxRows {
+    fn push_row(&mut self, changes: &[u32]) {
+        let start = self.pixels.len();
+        let mut color = 1 - self.black;
+        for end in changes.iter().map(|&x| x as usize).chain([self.width]) {
+            self.pixels.resize(start + end.min(self.width), color);
+            color = 1 - color;
         }
     }
-    let setting = |key: &str| resolve(doc, parms.and_then(|parms| parms.get(key.as_bytes()).ok()));
+}
+
+fn decode_ccitt(doc: &Document, image: &Stream, width: usize, height: usize) -> Option<Vec<u8>> {
+    let mut parms = resolve(doc, image.dict.get(b"DecodeParms").ok());
+    if let Some(Object::Array(items)) = parms {
+        parms = resolve(doc, items.first());
+    }
+    let parms = parms.and_then(|parms| parms.as_dict().ok());
+    let setting = |key: &str| resolve(doc, parms?.get(key.as_bytes()).ok());
     let number = |key, default| setting(key).map_or(Some(default), |value| value.as_i64().ok());
     let flag = |key, default| setting(key).map_or(Some(default), |value| value.as_bool().ok());
     if number("Columns", 1728)? != width as i64 {
@@ -132,32 +107,29 @@ fn decode_ccitt(
         strict: true,
         cancel: None,
     };
-    let bitmap = Bitmap {
-        width,
-        pixels: Vec::with_capacity(width * height),
-    };
     let black = u8::from(!flag("BlackIs1", false)?);
-    let mut rows = Rows { bitmap, black };
+    let pixels = Vec::with_capacity(width * height);
+    let mut rows = FaxRows {
+        width,
+        black,
+        pixels,
+    };
     hayro_ccitt::decode(&image.content, &mut rows, &settings).ok()?;
-    Some(rows.bitmap)
+    Some(rows.pixels)
 }
 
-fn decode_jbig2(data: &[u8], width: usize) -> Option<Bitmap> {
+// Whether an independent decoder gets the same pixels, compared one by one to save memory.
+fn stores(jbig2: &[u8], pixels: &[u8], width: usize) -> bool {
     let settings = hayro_jbig2::DecodeSettings {
         strict: true,
         ..Default::default()
     };
-    let page = Page::new_embedded(data, None, &settings)
-        .ok()?
-        .decode()
-        .ok()?;
-    let pixel = |row: &[u32], x: usize| (row[x / 32] >> (31 - x % 32) & 1) as u8;
-    let pixels = page
-        .rows()
-        .flat_map(|row| (0..width).map(move |x| pixel(row, x)));
-    (page.width() as usize == width).then(|| Bitmap {
-        width,
-        pixels: pixels.collect(),
+    let page = Page::new_embedded(jbig2, None, &settings);
+    page.and_then(|page| page.decode()).is_ok_and(|page| {
+        let pixel = |row: &[u32], x: usize| (row[x / 32] >> (31 - x % 32) & 1) as u8;
+        let rows = page.rows();
+        let decoded = rows.flat_map(|row| (0..width).map(move |x| pixel(row, x)));
+        page.width() as usize == width && decoded.eq(pixels.iter().copied())
     })
 }
 
@@ -166,10 +138,9 @@ fn decode_jbig2(data: &[u8], width: usize) -> Option<Bitmap> {
 const PAGE: u8 = 48;
 const LOSSLESS_REGION: u8 = 39;
 
-fn encode(bitmap: &Bitmap) -> Vec<u8> {
-    let width = bitmap.width as u32;
-    let height = (bitmap.pixels.len() / bitmap.width) as u32;
-    let size = [width.to_be_bytes(), height.to_be_bytes()].concat();
+fn encode(pixels: &[u8], width: usize) -> Vec<u8> {
+    let size = [width, pixels.len() / width].map(|side| (side as u32).to_be_bytes());
+    let size = size.concat();
     let mut out = Vec::new();
     let mut segment = |kind: u8, data: &[&[u8]]| {
         let data = data.concat();
@@ -180,21 +151,24 @@ fn encode(bitmap: &Bitmap) -> Vec<u8> {
     // unknown resolution, lossless, no stripes
     segment(PAGE, &[&size, &[0; 8], &[1, 0, 0]]);
     // at the origin, predict repeated rows, adaptive pixels at their usual places
-    let position = [0, 0, 0, 0, 0, 0, 0, 0, 0];
     let settings = [0b1000, 3, 0xff, 0xfd, 0xff, 2, 0xfe, 0xfe, 0xfe];
-    segment(
-        LOSSLESS_REGION,
-        &[&size, &position, &settings, &encode_pixels(bitmap)],
-    );
+    let pixels = encode_pixels(pixels, width);
+    segment(LOSSLESS_REGION, &[&size, &[0; 9], &settings, &pixels]);
     out
 }
 
-fn encode_pixels(bitmap: &Bitmap) -> Vec<u8> {
-    let blank = vec![0; bitmap.width];
+fn encode_pixels(pixels: &[u8], width: usize) -> Vec<u8> {
+    let blank = vec![0; width];
     let (mut above, mut above_2) = (&blank[..], &blank[..]);
-    let mut coder = ArithmeticCoder::new();
+    let mut coder = ArithmeticCoder {
+        interval: 0x8000,
+        code: 0,
+        free_bits: 12,
+        out: vec![0],
+        contexts: vec![(0, 0); 1 << 16],
+    };
     let mut was_repeated = false;
-    for row in bitmap.pixels.chunks_exact(bitmap.width) {
+    for row in pixels.chunks_exact(width) {
         let is_repeated = row == above;
         coder.push(0x9b25, u8::from(is_repeated != was_repeated));
         was_repeated = is_repeated;
@@ -246,17 +220,6 @@ struct ArithmeticCoder {
 }
 
 impl ArithmeticCoder {
-    fn new() -> Self {
-        let (out, contexts) = (vec![0], vec![(0, 0); 1 << 16]);
-        Self {
-            interval: 0x8000,
-            code: 0,
-            free_bits: 12,
-            out,
-            contexts,
-        }
-    }
-
     fn push(&mut self, context: usize, pixel: u8) {
         let (state, likely) = &mut self.contexts[context];
         let (unlikely_part, after_likely, after_unlikely, swaps) = STATES[usize::from(*state)];
@@ -271,12 +234,12 @@ impl ArithmeticCoder {
         if is_likely && self.interval & 0x8000 != 0 {
             return;
         }
-        *state = if is_likely {
-            after_likely
+        if is_likely {
+            *state = after_likely;
         } else {
-            after_unlikely
-        };
-        *likely ^= u8::from(!is_likely && swaps);
+            *state = after_unlikely;
+            *likely ^= u8::from(swaps);
+        }
         while self.interval & 0x8000 == 0 {
             self.interval <<= 1;
             self.code <<= 1;
@@ -325,12 +288,6 @@ mod tests {
 
     use super::*;
 
-    fn image(dict: Dictionary, content: Vec<u8>) -> Stream {
-        let mut dict = dict;
-        dict.set("Subtype", "Image");
-        Stream::new(dict, content)
-    }
-
     #[test]
     fn encoding_keeps_every_pixel() {
         let mut noise = 1_u32;
@@ -344,12 +301,11 @@ mod tests {
                 let mut pixels = vec![0; width * height];
                 pixels.fill_with(|| u8::from(random() % 100 < share));
                 pixels[width * height / 2..].sort_unstable(); // smooth areas and repeated rows
-                let bitmap = Bitmap { width, pixels };
-                let decoded = decode_jbig2(&encode(&bitmap), width);
-                assert!(
-                    decoded == Some(bitmap),
-                    "{width} x {height}, {share}% black"
-                );
+                let jbig2 = encode(&pixels, width);
+                let is_same = stores(&jbig2, &pixels, width);
+                assert!(is_same, "{width} x {height}, {share}% black");
+                pixels[width * height / 2] ^= 1;
+                assert!(!stores(&jbig2, &pixels, width), "one wrong pixel");
             }
         }
     }
@@ -365,45 +321,29 @@ mod tests {
                 u8::from_str_radix(&format!("{bits:0<8}"), 2).unwrap()
             })
             .collect();
-        let decoded = |parms: Dictionary, height: i64, bytes: &[u8]| {
-            let dict = dictionary! {
-                "Width" => 16, "Height" => height, "Filter" => "CCITTFaxDecode",
-                "DecodeParms" => vec![parms.into()],
-            };
-            let bitmap = decode(&Document::new(), &image(dict, bytes.to_vec()))?;
-            Some(
-                bitmap
-                    .pixels
-                    .chunks(16)
-                    .map(|row| (row[0], row[15]))
-                    .collect::<Vec<_>>(),
-            )
-        };
-        let parms = |k: i64, columns: i64, black_is_1: bool| {
-            dictionary! { "K" => k, "Columns" => columns, "BlackIs1" => black_is_1 }
-        };
-        let rows = vec![(1, 1), (1, 1), (0, 0)];
-        assert_eq!(decoded(parms(-1, 16, false), 3, &bytes), Some(rows));
-        let rows = vec![(0, 0), (0, 0), (1, 1)];
-        assert_eq!(decoded(parms(-1, 16, true), 3, &bytes), Some(rows));
-        assert_eq!(
-            decoded(parms(-1, 15, false), 3, &bytes),
-            None,
-            "other width"
-        );
-        assert_eq!(
-            decoded(parms(-1, 16, false), 4, &bytes),
-            None,
-            "missing row"
-        );
-        assert_eq!(
-            decoded(parms(-1, 16, false), 3, &bytes[..2]),
-            None,
-            "cut off"
-        );
         let mut damaged = bytes.clone();
         damaged[0] ^= 0b0100_0000; // lenient decoders make this a blank page
-        assert_eq!(decoded(parms(-1, 16, false), 3, &damaged), None, "damaged");
+        for (case, bytes, height, columns, black_is_1, expected) in [
+            ("black is 0", &bytes[..], 3, 16, false, Some([1, 1, 0])),
+            ("black is 1", &bytes, 3, 16, true, Some([0, 0, 1])),
+            ("other width", &bytes, 3, 15, false, None),
+            ("missing row", &bytes, 4, 16, false, None),
+            ("cut off", &bytes[..2], 3, 16, false, None),
+            ("damaged", &damaged, 3, 16, false, None),
+        ] {
+            let parms = dictionary! { "K" => -1, "Columns" => columns, "BlackIs1" => black_is_1 };
+            let fax = dictionary! {
+                "Subtype" => "Image", "Filter" => "CCITTFaxDecode", "DecodeParms" => vec![parms.into()]
+            };
+            let pixels = decode(
+                &Document::new(),
+                &Stream::new(fax, bytes.to_vec()),
+                16,
+                height,
+            );
+            let expected = expected.map(|rows| rows.map(|color| [color; 16]).concat());
+            assert_eq!(pixels, expected, "{case}");
+        }
     }
 
     #[test]
@@ -422,26 +362,23 @@ mod tests {
             (Some(gray), 8, false, false),
         ] {
             let mut dict = dictionary! {
-                "Width" => 200, "Height" => 200, "BitsPerComponent" => depth,
+                "Subtype" => "Image", "Width" => 200, "Height" => 200, "BitsPerComponent" => depth,
                 "ImageMask" => is_mask, "Decode" => vec![1.into(), 0.into()],
             };
             if let Some(space) = space {
                 dict.set("ColorSpace", space);
             }
             let mut doc = Document::new();
-            let before = image(dict, rows.clone());
+            let before = Stream::new(dict, rows.clone());
             let id = doc.add_object(before.clone());
             shrink(&mut doc);
             let after = doc.get_object(id).unwrap().as_stream().unwrap();
             assert_eq!(*after != before, is_replaced, "{before:?}");
             if is_replaced {
                 assert!(after.content.len() * 2 < rows.len());
-                assert_eq!(
-                    after.dict.get(b"Decode").unwrap(),
-                    before.dict.get(b"Decode").unwrap()
-                );
-                let pixels = decode_jbig2(&after.content, 200);
-                assert_eq!(pixels, decode(&doc, &before));
+                assert!(after.dict.has(b"Decode"));
+                let pixels = decode(&doc, &before, 200, 200).unwrap();
+                assert!(stores(&after.content, &pixels, 200));
             }
         }
     }

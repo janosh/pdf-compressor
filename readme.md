@@ -33,7 +33,7 @@ pdf-compressor -i report.pdf       # replace original (moved to the system trash
 pdf-compressor --images 150dpi scan.pdf # much smaller if the PDF contains large images
 ```
 
-All inputs are validated (output paths, stats file type, file existence) before anything is compressed. A file that can't be compressed is reported and left untouched while the others go on. (If `-i` can't move the result into place, the original is in the trash.) That includes damaged PDFs and digitally signed ones, whose signature would become invalid.
+All inputs are validated (output paths, stats file type, file existence) before anything is compressed. A file that can't be compressed is reported and left untouched while the others go on. That includes damaged PDFs and digitally signed ones, whose signature would become invalid. If `-i` can't move the result into place, the original is in the trash.
 
 ## Options
 

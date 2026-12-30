@@ -5,29 +5,23 @@
 use hayro_ccitt::EncodingMode;
 use hayro_jbig2::Page;
 use lopdf::{Document, Object, Stream};
-use rayon::prelude::*;
 
-use crate::images::{Colors, colors, dimensions, resolve};
-use crate::pdf::unpack;
+use crate::images::{Colors, colors, dimensions, is_image};
+use crate::pdf::{Progress, map_streams, resolve, unpack};
 
 /// Replace black-and-white images that are smaller as JBIG2.
-pub fn shrink(doc: &mut Document) {
-    let smaller: Vec<_> = doc
-        .objects
-        .par_iter()
-        .filter_map(|(&id, object)| {
-            let image = object.as_stream().ok()?;
-            let (width, height) = dimensions(&image.dict)?;
-            // blank pages take a few bytes at any size, so limit the memory they need
-            if width * height > 150_000_000 {
-                return None;
-            }
-            let pixels = decode(doc, image, width, height)?;
-            let data = encode(&pixels, width);
-            let is_smaller = data.len() < image.content.len();
-            (is_smaller && stores(&data, &pixels, width)).then_some((id, data))
-        })
-        .collect();
+pub fn shrink(doc: &mut Document, progress: Progress) {
+    let smaller = map_streams(doc, "repacking scans", progress, is_image, |id, image| {
+        let (width, height) = dimensions(&image.dict)?;
+        // blank pages take a few bytes at any size, so limit the memory they need
+        if width * height > 150_000_000 {
+            return None;
+        }
+        let pixels = decode(doc, image, width, height)?;
+        let data = encode(&pixels, width);
+        let is_smaller = data.len() < image.content.len();
+        (is_smaller && stores(&data, &pixels, width)).then_some((id, data))
+    });
     for (id, data) in smaller {
         if let Some(Object::Stream(image)) = doc.objects.get_mut(&id) {
             image.dict.remove(b"DecodeParms");
@@ -418,7 +412,7 @@ mod tests {
             let mut doc = Document::new();
             let before = Stream::new(dict, rows.clone());
             let id = doc.add_object(before.clone());
-            shrink(&mut doc);
+            shrink(&mut doc, &|_, _| {});
             let after = doc.get_object(id).unwrap().as_stream().unwrap();
             assert_eq!(*after != before, is_replaced, "{before:?}");
             if is_replaced {

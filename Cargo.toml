@@ -25,6 +25,9 @@ rayon = "1"
 trash = "5"
 zune-jpeg = "0.5.17" # first to read YCCK
 
+[dev-dependencies]
+hayro = "0.10" # renders pages to check that they look the same
+
 [lints.rust]
 unsafe_code = "forbid"
 

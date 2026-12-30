@@ -4,6 +4,7 @@ mod files;
 mod images;
 mod jpeg;
 mod pdf;
+mod placement;
 mod png;
 mod scans;
 mod visual;
@@ -97,7 +98,8 @@ fn main() -> ExitCode {
 /// stay clean. An empty message clears the line.
 fn status(msg: impl Display) {
     if std::io::stderr().is_terminal() {
-        eprint!("\r\x1b[2K{msg}");
+        // don't wrap long lines, only the last row could be cleared
+        eprint!("\r\x1b[2K\x1b[?7l{msg}\x1b[?7h");
     }
 }
 
@@ -122,19 +124,22 @@ fn run(cli: &Cli) -> Result<bool> {
         max_size: cli.max_size,
         dry_run: cli.dry_run,
     };
-    let options = pdf::Options {
-        images: cli.images,
-        strip_tags: cli.strip_tags,
-        password: cli.password.as_deref(),
-    };
-
     let mut stats = Vec::with_capacity(pdfs.len());
     for (idx, (pdf, dest)) in pdfs.iter().zip(&dests).enumerate() {
         let counter = match pdfs.len() {
             1 => String::new(),
             n_files => format!("[{}/{n_files}] ", idx + 1),
         };
-        status(format!("{counter}compressing {}", pdf.display()));
+        status(format!("{counter}reading {}", pdf.display()));
+        let progress = |step: &str, percent: usize| {
+            status(format!("{counter}{step}, {percent}%: {}", pdf.display()));
+        };
+        let options = pdf::Options {
+            images: cli.images,
+            strip_tags: cli.strip_tags,
+            password: cli.password.as_deref(),
+            progress: &progress,
+        };
         let stat = files::compress(pdf, dest, &options, goal);
         status("");
         let line = report_line(&stat, goal);

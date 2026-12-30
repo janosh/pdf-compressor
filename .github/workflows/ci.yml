@@ -30,6 +30,9 @@ jobs:
 
       - name: Run tests
         run: cargo test
+        env:
+          FUZZ_RUNS: 5000
+          FUZZ_START: ${{ github.run_number }}0000 # damages PDFs in new ways each time
 
   prek:
     runs-on: ubuntu-latest

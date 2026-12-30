@@ -2,8 +2,11 @@
 //! streams, drops unreachable objects and stores the rest in object streams. Image
 //! recompression, the only lossy step, is opt-in and lives in `images`.
 
+use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
+use std::sync::{Mutex, PoisonError};
 
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
@@ -12,8 +15,11 @@ use lopdf::{Document, LoadOptions, Object, ObjectId, SaveOptions, Stream};
 use rayon::prelude::*;
 
 use crate::Result;
-use crate::images::{self, ImageMode, Skipped};
+use crate::images::{self, ImageMode, Skipped, dimensions};
 use crate::{jpeg, png, scans};
+
+/// Called with what's being done and how many percent of that are.
+pub type Progress<'a> = &'a (dyn Fn(&str, usize) + Sync);
 
 #[derive(Clone, Copy)]
 pub struct Options<'a> {
@@ -21,6 +27,7 @@ pub struct Options<'a> {
     /// Remove the accessibility structure screen readers use.
     pub strip_tags: bool,
     pub password: Option<&'a str>,
+    pub progress: Progress<'a>,
 }
 
 /// What compressing a PDF changed.
@@ -69,14 +76,18 @@ pub fn compress(pdf: &[u8], options: &Options) -> Result<(Vec<u8>, Report)> {
         strip_tags(&mut doc);
     }
     doc.prune_objects();
-    doc.objects.par_iter_mut().for_each(|(_, object)| {
-        if let Object::Stream(stream) = object {
-            repack(stream);
-        }
-    });
+    let progress = options.progress;
+    let repacked = map_streams(
+        &doc,
+        "repacking",
+        progress,
+        |_| true,
+        |id, stream| Some((id, Object::Stream(repack(stream)?))),
+    );
+    doc.objects.extend(repacked);
     // these have to beat repacked data
-    let skipped = images::shrink(&mut doc, options.images);
-    scans::shrink(&mut doc);
+    let skipped = images::shrink(&mut doc, options.images, progress);
+    scans::shrink(&mut doc, progress);
     merge_duplicate_streams(&mut doc);
     doc.prune_objects(); // e.g. palettes of images that are now JPEGs
     let after = usage(&doc);
@@ -186,6 +197,59 @@ fn strip_tags(doc: &mut Document) {
     }
 }
 
+/// Most pixels to work on at once unless a single image has more. Takes about 1 GB.
+const MAX_PIXELS: usize = 100_000_000;
+
+// Split items with these numbers of pixels into groups small enough to be worked on at once.
+fn batches<T>(mut items: Vec<(usize, T)>) -> Vec<Vec<T>> {
+    items.sort_by_key(|&(n_pixels, _)| Reverse(n_pixels));
+    let (mut batches, mut left) = (Vec::new(), 0);
+    for (n_pixels, item) in items {
+        if batches.is_empty() || n_pixels > left {
+            batches.push(Vec::new());
+            left = MAX_PIXELS;
+        }
+        left = left.saturating_sub(n_pixels);
+        batches.last_mut().expect("just added").push(item);
+    }
+    batches
+}
+
+/// Results of `work` on all wanted streams, in any order. Works on many at once, but only on a few
+/// large images, since these need a lot of memory.
+pub fn map_streams<T: Send>(
+    doc: &Document,
+    step: &str,
+    progress: Progress,
+    is_wanted: impl Fn(&Stream) -> bool,
+    work: impl Fn(ObjectId, &Stream) -> Option<T> + Sync,
+) -> Vec<T> {
+    let streams = doc.objects.iter().filter_map(|(&id, object)| {
+        let stream = object.as_stream().ok().filter(|stream| is_wanted(stream))?;
+        let n_pixels = dimensions(&stream.dict).map_or(0, |(width, height)| width * height);
+        Some((n_pixels, (id, stream)))
+    });
+    let streams: Vec<_> = streams.collect();
+    let sizes = streams.iter().map(|(_, (_, stream))| stream.content.len());
+    let total = sizes.sum::<usize>().max(1);
+    let done = Mutex::new(0);
+    let work = |(id, stream): (ObjectId, &Stream)| {
+        let result = work(id, stream);
+        let mut done = done.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = *done * 100 / total;
+        *done += stream.content.len();
+        let after = *done * 100 / total;
+        if after > before {
+            progress(step, after);
+        }
+        result
+    };
+    let batches = batches(streams).into_iter();
+    batches
+        .flat_map(|batch| batch.into_par_iter().filter_map(work).collect::<Vec<_>>())
+        .collect()
+}
+
 /// Streams that unpack to more bytes stay as they are, a few kB can be made to fill all memory.
 const MAX_SIZE: usize = 1 << 30;
 
@@ -218,6 +282,10 @@ pub fn unpack(stream: &Stream) -> Option<Vec<u8>> {
     stream.get_plain_content_with_limit(MAX_SIZE).ok()
 }
 
+pub fn resolve<'a>(doc: &'a Document, object: Option<&'a Object>) -> Option<&'a Object> {
+    doc.dereference(object?).ok().map(|(_, object)| object)
+}
+
 pub fn inflate(data: &[u8]) -> Option<Vec<u8>> {
     let mut inflated = Vec::new();
     let mut decoder = ZlibDecoder::new(data).take(MAX_SIZE as u64 + 1);
@@ -225,49 +293,45 @@ pub fn inflate(data: &[u8]) -> Option<Vec<u8>> {
     (size <= MAX_SIZE).then_some(inflated)
 }
 
-// Recompress a stream's data if that makes it smaller. Damaged data is left as it is.
-fn repack(stream: &mut Stream) {
+// The same stream in fewer bytes. None if it wouldn't shrink or is damaged.
+fn repack(stream: &Stream) -> Option<Stream> {
     // XMP metadata stays readable for tools that scan files for it
     if stream.dict.has_type(b"Metadata") {
-        return;
+        return None;
     }
     let has_settings = stream.dict.has(b"DecodeParms");
     let filters = stream.filters().unwrap_or_default();
     let has_filter = stream.dict.has(b"Filter");
+    let is_smaller = |new: &Stream| new.content.len() < stream.content.len();
     let data = match filters[..] {
-        [] if !has_filter => Some(stream.content.clone()),
-        [b"FlateDecode" | b"Fl"] => inflate(&stream.content),
+        [] if !has_filter => Cow::from(&stream.content),
+        [b"FlateDecode" | b"Fl"] => inflate(&stream.content)?.into(),
         [b"DCTDecode"] => {
-            if let Some(jpeg) = jpeg::repack(&stream.content) {
-                stream.set_content(jpeg);
-            }
-            return;
+            let jpeg = jpeg::repack(&stream.content)?;
+            return Some(Stream::new(stream.dict.clone(), jpeg));
         }
         [b"FlateDecode", b"DCTDecode"] if !has_settings => {
-            if let Some(jpeg) = inflate(&stream.content) {
-                let jpeg = jpeg::repack(&jpeg).unwrap_or(jpeg);
-                if jpeg.len() < stream.content.len() {
-                    stream.dict.set("Filter", "DCTDecode");
-                    stream.set_content(jpeg);
-                }
-            }
-            return;
+            let jpeg = inflate(&stream.content)?;
+            let jpeg = jpeg::repack(&jpeg).unwrap_or(jpeg);
+            let mut new = Stream::new(stream.dict.clone(), jpeg);
+            new.dict.set("Filter", "DCTDecode");
+            return Some(new).filter(is_smaller);
         }
-        _ => None,
+        _ => return None,
     };
-    let Some(data) = data else { return };
     // Any predictor in /DecodeParms stays, its rows compress better than plain ones
-    let packed = deflate(&data);
-    if packed.len() < stream.content.len() {
-        if !has_filter {
-            stream.dict.remove(b"DecodeParms");
-            stream.dict.set("Filter", "FlateDecode");
-        }
-        stream.set_content(packed);
+    let mut new = Stream::new(stream.dict.clone(), deflate(&data));
+    if !has_filter {
+        new.dict.remove(b"DecodeParms");
+        new.dict.set("Filter", "FlateDecode");
+    }
+    if !is_smaller(&new) {
+        new = stream.clone();
     }
     if !has_filter || !has_settings {
-        png::shrink(stream, &data);
+        png::shrink(&mut new, &data);
     }
+    Some(new).filter(is_smaller)
 }
 
 // Point all references to identical streams (repeated logos, fonts) at the first copy.
@@ -308,6 +372,7 @@ fn merge_duplicate_streams(doc: &mut Document) {
 #[cfg(test)]
 mod tests {
     use std::fmt::Write as _;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
 
     use clap::ValueEnum;
     use lopdf::xref::XrefType;
@@ -319,6 +384,7 @@ mod tests {
         images: ImageMode::Keep,
         strip_tags: false,
         password: None,
+        progress: &|_, _| {},
     };
 
     // Lenient loading would repair damage done by compressing.
@@ -464,9 +530,9 @@ mod tests {
             (dictionary! { "Filter" => "LZWDecode" }, &data, false),
         ] {
             let before = Stream::new(dict, content.clone());
-            let mut after = before.clone();
-            repack(&mut after);
+            let after = repack(&before);
             if is_repacked {
+                let after = after.unwrap();
                 assert!(after.content.len() < 200, "{before:?}");
                 assert_eq!(inflate(&after.content).unwrap(), data);
                 assert_eq!(
@@ -474,7 +540,7 @@ mod tests {
                     before.dict.get(b"DecodeParms").ok()
                 );
             } else {
-                assert_eq!(after, before);
+                assert!(after.is_none(), "{before:?}");
             }
         }
     }
@@ -568,7 +634,8 @@ mod tests {
         }
     }
 
-    // A page with every kind of image, uncompressed where possible so damage reaches everything.
+    // A page with text, lines and every kind of image in a row, drawn at 480 and again at 240 dpi.
+    // Uncompressed where possible so damage reaches everything.
     fn varied_pdf() -> Vec<u8> {
         let mut doc = Document::with_version("1.5");
         let side = 80_usize;
@@ -592,6 +659,11 @@ mod tests {
         let busy: Vec<_> = (0..side * side * 3)
             .map(|idx| (idx * idx / 7) as u8)
             .collect();
+        // 1 bit per pixel
+        let is_white =
+            |idx: usize| (idx % side).abs_diff(40).pow(2) + (idx / side).abs_diff(40).pow(2) > 900;
+        let byte = |idx| (0..8).fold(0, |byte, bit| byte << 1 | u8::from(is_white(idx * 8 + bit)));
+        let disk = (0..side * side / 8).map(byte).collect();
         let mut jpeg = Vec::new();
         let encoder = jpeg_encoder::Encoder::new(&mut jpeg, 80);
         let px = side as u16;
@@ -626,31 +698,34 @@ mod tests {
             image(rgb, 8, Some("DCTDecode"), jpeg),
             wrapped,
             image(palette.into(), 8, None, shades(1)),
-            image(gray, 1, None, shades(1)[..side * side / 8].to_vec()),
+            image(gray, 1, None, disk),
         ];
         let mut xobjects = Dictionary::new();
-        let mut content = String::from("q 20 0 0 20 0 0 cm");
+        let mut content = String::from("q 12 0 0 12 0 0 cm");
         for (idx, image) in images.into_iter().enumerate() {
             xobjects.set(format!("I{idx}"), doc.add_object(image));
-            write!(content, " /I{idx} Do").unwrap();
+            write!(content, " /I{idx} Do 1 0 0 1 1 0 cm").unwrap();
         }
+        content += " Q";
+        let matrix = [2, 0, 0, 2, 0, 12].map(Object::from).to_vec();
         let form = dictionary! {
-            "Subtype" => "Form", "Matrix" => vec![2.into(), 0.into(), 0.into(), 2.into(), 0.into(), 0.into()],
+            "Subtype" => "Form", "Matrix" => matrix,
+            "BBox" => [0, 0, 72, 12].map(Object::from).to_vec(),
             "Resources" => dictionary! { "XObject" => xobjects.clone() },
         };
-        xobjects.set(
-            "F",
-            doc.add_object(Stream::new(form, content.clone().into_bytes())),
-        );
-        let content = doc.add_object(Stream::new(
-            dictionary! {},
-            (content + " /F Do Q").into_bytes(),
-        ));
+        let form = Stream::new(form, content.clone().into_bytes());
+        xobjects.set("F", doc.add_object(form));
+        content += " /F Do 0 0 1 RG 2 38 m 140 44 l S BT /T 12 Tf 4 48 Td (Some text) Tj ET";
+        let content = doc.add_object(Stream::new(dictionary! {}, content.into_bytes()));
+        let font =
+            dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" };
         let pages = doc.new_object_id();
         let page = doc.add_object(dictionary! {
             "Type" => "Page", "Parent" => pages, "Contents" => content,
-            "Resources" => dictionary! { "XObject" => xobjects },
-            "MediaBox" => vec![0.into(), 0.into(), 72.into(), 72.into()],
+            "Resources" => dictionary! {
+                "XObject" => xobjects, "Font" => dictionary! { "T" => font },
+            },
+            "MediaBox" => vec![0.into(), 0.into(), 144.into(), 62.into()],
         });
         let kids = vec![page.into()];
         doc.set_object(
@@ -688,7 +763,7 @@ mod tests {
         // both JPEGs were the same, one had another encoding on top
         let expected = [
             "CCITTFaxDecode",
-            "FlateDecode",
+            "JBIG2Decode",
             "predicted",
             "predicted",
             "predicted",
@@ -697,12 +772,91 @@ mod tests {
         assert_eq!(encodings, expected);
     }
 
-    // Set FUZZ_RUNS to try more than a few, e.g. after changing how something is read.
+    // Red, green and blue of every pixel on the only page.
+    fn render(pdf: Vec<u8>) -> Vec<u8> {
+        use hayro::hayro_interpret::InterpreterSettings;
+        use hayro::hayro_syntax::Pdf;
+        use hayro::vello_cpu::color::palette::css::WHITE;
+
+        let pdf = Pdf::new(pdf).unwrap();
+        let scale = hayro::PixmapSettings {
+            x_scale: 4.0,
+            y_scale: 4.0,
+            bg_color: WHITE,
+        };
+        let page = hayro::render(
+            &pdf.pages()[0],
+            &hayro::RenderCache::new(),
+            &InterpreterSettings::default(),
+            &hayro::RenderSettings::default(),
+            &scale,
+        );
+        let pixels = page.data_as_u8_slice().as_chunks::<4>().0;
+        pixels.iter().flat_map(|&[r, g, b, _]| [r, g, b]).collect()
+    }
+
+    #[test]
+    fn pages_look_the_same() {
+        let pdf = varied_pdf();
+        let before = render(pdf.clone());
+        let row_len = 144 * 4 * 3;
+        // text and lines, large images, small images
+        for rows in [0..100, 100..200, 200..248] {
+            let part = &before[rows.start * row_len..rows.end * row_len];
+            let n_drawn = part.iter().filter(|&&value| value < 250).count();
+            assert!(n_drawn > 1000, "only {n_drawn} values drawn in {rows:?}");
+        }
+        for &images in ImageMode::value_variants() {
+            let options = Options { images, ..LOSSLESS };
+            let after = render(compress(&pdf, &options).unwrap().0);
+            assert_eq!(after.len(), before.len());
+            let diffs = before.iter().zip(&after).map(|(a, b)| a.abs_diff(*b));
+            let diff = diffs.map(f64::from).sum::<f64>() / before.len() as f64;
+            // most images are mere noise, which gets blurred
+            let limit = if images == ImageMode::Keep { 0.0 } else { 9.0 };
+            assert!(diff <= limit, "{images:?} changes values by {diff}");
+        }
+    }
+
+    #[test]
+    fn few_large_images_are_worked_on_at_once() {
+        let millions = [0, 30, 150, 60, 0, 40, 99];
+        let items = millions.map(|size| (size * 1_000_000, size));
+        let expected = [vec![150], vec![99], vec![60, 40], vec![30, 0, 0]];
+        assert_eq!(batches(items.to_vec()), expected);
+    }
+
+    #[test]
+    fn progress_of_every_step_reaches_100_percent() {
+        let calls = Mutex::new(Vec::new());
+        let options = Options {
+            images: ImageMode::Dpi150,
+            progress: &|step, percent| calls.lock().unwrap().push((step.to_owned(), percent)),
+            ..LOSSLESS
+        };
+        compress(&varied_pdf(), &options).unwrap();
+        let calls = calls.into_inner().unwrap();
+        let steps: Vec<_> = calls.chunk_by(|a, b| a.0 == b.0).collect();
+        let names = steps.iter().map(|step| step[0].0.as_str());
+        let expected = [
+            "repacking",
+            "recompressing images at 150 dpi",
+            "repacking scans",
+        ];
+        assert_eq!(names.collect::<Vec<_>>(), expected);
+        for step in steps {
+            assert!(step.is_sorted_by(|a, b| a.1 < b.1), "{step:?}");
+            assert_eq!(step.last().unwrap().1, 100);
+        }
+    }
+
+    // Set FUZZ_RUNS to try more than a few, FUZZ_START to try others.
     #[test]
     fn damaged_pdfs_never_crash() {
-        let runs = std::env::var("FUZZ_RUNS").map_or(400, |runs| runs.parse().unwrap());
+        let setting = |key, default| std::env::var(key).map_or(default, |num| num.parse().unwrap());
+        let (start, runs) = (setting("FUZZ_START", 0_u64), setting("FUZZ_RUNS", 400));
         let pdf = varied_pdf();
-        let (n_ok, n_refused): (Vec<_>, Vec<_>) = (0_u64..runs)
+        let (n_ok, n_refused): (Vec<_>, Vec<_>) = (start..start + runs)
             .into_par_iter()
             .map(|run| {
                 let mut state = run.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
@@ -724,7 +878,8 @@ mod tests {
                 }
                 let images = ImageMode::value_variants()[random(5)];
                 let options = Options { images, ..LOSSLESS };
-                let Ok(result) = std::panic::catch_unwind(|| compress(&damaged, &options)) else {
+                let Ok(result) = catch_unwind(AssertUnwindSafe(|| compress(&damaged, &options)))
+                else {
                     let file = std::env::temp_dir().join(format!("crash-{run}.pdf"));
                     std::fs::write(&file, damaged).unwrap();
                     panic!("run {run} with {images:?} crashed, see {}", file.display());

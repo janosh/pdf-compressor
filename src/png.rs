@@ -14,7 +14,13 @@ pub fn shrink(image: &mut Stream, pixels: &[u8]) {
     };
     let channels = pixels.len() / (width * height);
     let is_complete = pixels.len() == width * height * channels;
-    if !is_complete || !(1..=4).contains(&channels) || !matches!(depth, Ok(Object::Integer(8))) {
+    // every predictor is tried on a whole row, so limit the memory it needs
+    let is_too_wide = width > usize::from(u16::MAX);
+    if !is_complete
+        || is_too_wide
+        || !(1..=4).contains(&channels)
+        || !matches!(depth, Ok(Object::Integer(8)))
+    {
         return;
     }
     let mut smaller = Stream::new(image.dict.clone(), pack(pixels, width * channels, channels));
@@ -114,6 +120,20 @@ mod tests {
                 let mut kept = plain.clone();
                 shrink(&mut kept, pixels);
                 assert_eq!(kept, plain);
+            }
+
+            // one wide row with the same content
+            for (width, is_predicted) in [(60_000, true), (70_000, false)] {
+                let row = pixels.iter().copied().cycle().take(width * channels);
+                let row: Vec<_> = row
+                    .enumerate()
+                    .map(|(x, value)| value ^ (x / 999) as u8)
+                    .collect();
+                let mut wide = image(8, &row);
+                wide.dict.set("Width", width as i64);
+                wide.dict.set("Height", 1);
+                shrink(&mut wide, &row);
+                assert_eq!(wide.dict.has(b"DecodeParms"), is_predicted, "{width}");
             }
         }
     }

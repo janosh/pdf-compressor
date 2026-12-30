@@ -367,7 +367,7 @@ fn channels(doc: &Document, space: &Object) -> Option<usize> {
 
 const SMALL: &str = "already small enough";
 const VISIBLE: &str = "would visibly change";
-const BLACK_AND_WHITE: &str = "black and white, so stored without loss";
+const ONE_BIT: &str = "1 bit per pixel, so only compressed without loss";
 const UNUSUAL_COLORS: &str = "unusual color space";
 const UNUSUAL_ENCODING: &str = "unusual or damaged encoding";
 
@@ -381,7 +381,7 @@ fn shrink_colors(
     let dict = &image.dict;
     let is_stencil = matches!(dict.get(b"ImageMask"), Ok(Object::Boolean(true)));
     if is_stencil || matches!(dict.get(b"BitsPerComponent"), Ok(Object::Integer(1))) {
-        return Err(BLACK_AND_WHITE);
+        return Err(ONE_BIT);
     }
     if image.content.len() < 4000 {
         return Err(SMALL);

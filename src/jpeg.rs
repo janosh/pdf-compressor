@@ -182,12 +182,16 @@ fn read_tables(mut content: &[u8], tables: &mut [Option<Lookup>; 8]) -> Option<(
         let mut lookup = Vec::with_capacity(1 << 16);
         for (&count, length) in counts.iter().zip(1..) {
             let (these, others) = symbols.split_at(usize::from(count));
+            let n_entries = 1 << (16 - length);
+            if lookup.len() + these.len() * n_entries > 1 << 16 {
+                return None; // more codes than 16 bits have room for
+            }
             for &symbol in these {
-                lookup.resize(lookup.len() + (1 << (16 - length)), (length, symbol));
+                lookup.resize(lookup.len() + n_entries, (length, symbol));
             }
             symbols = others;
         }
-        if lookup.len() > 1 << 16 || slot & 0b1110_1100 != 0 {
+        if slot & 0b1110_1100 != 0 {
             return None;
         }
         lookup.resize(1 << 16, (0, 0));

@@ -90,7 +90,9 @@ fn decode_ccitt(doc: &Document, image: &Stream, width: usize, height: usize) -> 
     let setting = |key: &str| resolve(doc, parms?.get(key.as_bytes()).ok());
     let number = |key, default| setting(key).map_or(Some(default), |value| value.as_i64().ok());
     let flag = |key, default| setting(key).map_or(Some(default), |value| value.as_bool().ok());
-    if number("Columns", 1728)? != width as i64 {
+    // readers disagree on what to show below the last row
+    let is_cut = !flag("EndOfBlock", true)? && (1..height as i64).contains(&number("Rows", 0)?);
+    if is_cut || number("Columns", 1728)? != width as i64 {
         return None;
     }
     let settings = hayro_ccitt::DecodeSettings {
@@ -107,12 +109,10 @@ fn decode_ccitt(doc: &Document, image: &Stream, width: usize, height: usize) -> 
         strict: true,
         cancel: None,
     };
-    let black = u8::from(!flag("BlackIs1", false)?);
-    let pixels = Vec::with_capacity(width * height);
     let mut rows = FaxRows {
         width,
-        black,
-        pixels,
+        black: u8::from(!flag("BlackIs1", false)?),
+        pixels: Vec::new(),
     };
     hayro_ccitt::decode(&image.content, &mut rows, &settings).ok()?;
     Some(rows.pixels)
@@ -313,36 +313,83 @@ mod tests {
     #[test]
     fn faxes_are_decoded_as_their_settings_say() {
         // 16 pixels wide: two black rows and a white one, then the end-of-block marker
-        let bits = "001 00110101 0000010111  1 1  0001  000000000001 000000000001".replace(' ', "");
-        let bytes = bits.as_bytes().chunks(8);
-        let bytes: Vec<u8> = bytes
-            .map(|bits| {
-                let bits = str::from_utf8(bits).unwrap();
-                u8::from_str_radix(&format!("{bits:0<8}"), 2).unwrap()
-            })
-            .collect();
-        let mut damaged = bytes.clone();
-        damaged[0] ^= 0b0100_0000; // lenient decoders make this a blank page
-        for (case, bytes, height, columns, black_is_1, expected) in [
-            ("black is 0", &bytes[..], 3, 16, false, Some([1, 1, 0])),
-            ("black is 1", &bytes, 3, 16, true, Some([0, 0, 1])),
-            ("other width", &bytes, 3, 15, false, None),
-            ("missing row", &bytes, 4, 16, false, None),
-            ("cut off", &bytes[..2], 3, 16, false, None),
-            ("damaged", &damaged, 3, 16, false, None),
+        let group_4 = "001 00110101 0000010111  1 1  0001  000000000001 000000000001";
+        let aligned =
+            "001 00110101 0000010111 000  1 1 000000  0001 0000  000000000001 000000000001";
+        let group_3 = "00110101 0000010111  00110101 0000010111  101010";
+        let mixed = "1 00110101 0000010111  0 1 1  1 101010";
+        let damaged = &group_4.replacen("001", "011", 1); // a blank page to lenient decoders
+        let black_first = Some([1, 1, 0]);
+        for (case, bits, height, parms, expected) in [
+            (
+                "group 4",
+                group_4,
+                3,
+                dictionary! { "K" => -1 },
+                black_first,
+            ),
+            (
+                "inverted",
+                group_4,
+                3,
+                dictionary! { "K" => -1, "BlackIs1" => true },
+                Some([0, 0, 1]),
+            ),
+            (
+                "aligned",
+                aligned,
+                3,
+                dictionary! { "K" => -1, "EncodedByteAlign" => true },
+                black_first,
+            ),
+            ("group 3", group_3, 3, dictionary! {}, black_first),
+            ("mixed", mixed, 3, dictionary! { "K" => 4 }, black_first),
+            (
+                "other width",
+                group_4,
+                3,
+                dictionary! { "K" => -1, "Columns" => 15 },
+                None,
+            ),
+            (
+                "fewer rows",
+                group_4,
+                3,
+                dictionary! { "K" => -1, "EndOfBlock" => false, "Rows" => 2 },
+                None,
+            ),
+            ("missing row", group_4, 4, dictionary! { "K" => -1 }, None),
+            (
+                "cut off",
+                &group_4[..20],
+                3,
+                dictionary! { "K" => -1 },
+                None,
+            ),
+            ("damaged", damaged, 3, dictionary! { "K" => -1 }, None),
         ] {
-            let parms = dictionary! { "K" => -1, "Columns" => columns, "BlackIs1" => black_is_1 };
-            let fax = dictionary! {
-                "Subtype" => "Image", "Filter" => "CCITTFaxDecode", "DecodeParms" => vec![parms.into()]
-            };
-            let pixels = decode(
-                &Document::new(),
-                &Stream::new(fax, bytes.to_vec()),
-                16,
-                height,
-            );
-            let expected = expected.map(|rows| rows.map(|color| [color; 16]).concat());
-            assert_eq!(pixels, expected, "{case}");
+            let bits = bits.replace(' ', "");
+            let byte =
+                |bits| u8::from_str_radix(&format!("{:0<8}", str::from_utf8(bits).unwrap()), 2);
+            let bytes: Vec<u8> = bits
+                .as_bytes()
+                .chunks(8)
+                .map(|bits| byte(bits).unwrap())
+                .collect();
+            let mut doc = Document::new();
+            let mut all_parms = dictionary! { "Columns" => doc.add_object(16) };
+            all_parms.extend(&parms);
+            for parms in [
+                Object::from(all_parms.clone()),
+                vec![all_parms.into()].into(),
+            ] {
+                let fax = dictionary! {
+                    "Subtype" => "Image", "Filter" => "CCITTFaxDecode", "DecodeParms" => parms
+                };
+                let pixels = decode(&doc, &Stream::new(fax, bytes.clone()), 16, height);
+                let expected = expected.map(|rows| rows.map(|color| [color; 16]).concat());
+                assert_eq!(pixels, expected, "{case}");
+            }
         }
     }
 

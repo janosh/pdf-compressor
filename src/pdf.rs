@@ -49,12 +49,12 @@ pub fn compress(pdf: &[u8], options: &Options) -> Result<Vec<u8>> {
         strip_tags(&mut doc);
     }
     images::shrink(&mut doc, options.images);
-    scans::shrink(&mut doc);
     doc.objects.par_iter_mut().for_each(|(_, object)| {
         if let Object::Stream(stream) = object {
             repack(stream);
         }
     });
+    scans::shrink(&mut doc); // has to beat repacked data
     merge_duplicate_streams(&mut doc);
     doc.prune_objects();
     // stray entries would mix with those of the object table, which shares its dictionary
@@ -152,7 +152,10 @@ pub fn unpack(stream: &Stream) -> Option<Vec<u8>> {
         }
     }
     let settings = [b"Filter".as_slice(), b"DecodeParms"].map(|key| stream.dict.get(key));
-    if settings.into_iter().flatten().any(has_reference) {
+    // lopdf ignores predictors in Brotli data
+    let filters = stream.filters().unwrap_or_default();
+    if settings.into_iter().flatten().any(has_reference) || filters.contains(&&b"BrotliDecode"[..])
+    {
         return None;
     }
     stream.get_plain_content_with_limit(MAX_SIZE).ok()
@@ -404,6 +407,8 @@ mod tests {
         };
         let predictor = || dictionary! { "Predictor" => 15, "Columns" => 3 };
         assert_eq!(unpack(&stream(predictor().into())).unwrap(), b"abcdef");
+        let brotli = dictionary! { "Filter" => "BrotliDecode" };
+        assert_eq!(unpack(&Stream::new(brotli, vec![0x3b])), None);
         let unfiltered = Stream::new(dictionary! { "Filter" => vec![] }, b"abc".to_vec());
         assert_eq!(unpack(&unfiltered).unwrap(), b"abc");
         let mut nested = predictor();
@@ -415,6 +420,37 @@ mod tests {
         ] {
             assert_eq!(unpack(&stream(parms)), None);
         }
+    }
+
+    #[test]
+    fn scans_keep_the_smallest_encoding() {
+        let mut doc = load(&tagged_pdf()).unwrap();
+        // noise that repeats every 64 rows, which only Flate finds
+        let mut noise = 1_u32;
+        let mut random = || {
+            noise = noise.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (noise >> 16) as u8
+        };
+        let tile: Vec<_> = (0..64 * 200).map(|_| random()).collect();
+        let is_scan = |stream: &Stream| stream.dict.has(b"Width");
+        for stream in doc
+            .objects
+            .values_mut()
+            .filter_map(|obj| obj.as_stream_mut().ok())
+        {
+            if is_scan(stream) {
+                stream.dict.set("Width", 1600);
+                stream.dict.set("Height", 1600);
+                stream.dict.set("BitsPerComponent", 1);
+                stream.set_content(tile.repeat(25));
+            }
+        }
+        let mut pdf = Vec::new();
+        doc.save_to(&mut pdf).unwrap();
+        let doc = load(&compress(&pdf, &LOSSLESS).unwrap()).unwrap();
+        let mut streams = doc.objects.values().filter_map(|obj| obj.as_stream().ok());
+        let scan = streams.find(|stream| is_scan(stream)).unwrap();
+        assert_eq!(scan.filters().unwrap(), [b"FlateDecode"]);
     }
 
     #[test]

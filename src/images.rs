@@ -402,6 +402,9 @@ fn is_inverted(doc: &Document, image: &Dictionary) -> Option<bool> {
 }
 
 fn shrink_mask(doc: &Document, mask: &Stream, scale: f64, limits: &Limits) -> Option<Stream> {
+    if scale >= MAX_SCALE {
+        return None;
+    }
     let Colors::Direct(1) = colors(doc, mask.dict.get(b"ColorSpace").ok()?)? else {
         return None;
     };
@@ -434,7 +437,10 @@ fn decode(image: &Stream, channels: usize) -> Option<Pixels> {
         [b"FlateDecode", b"DCTDecode"] if !image.dict.has(b"DecodeParms") => {
             decode_jpeg(&inflate(&image.content)?, channels)?
         }
-        [b"JPXDecode"] => decode_jpeg_2000(&image.content, channels)?,
+        // PDF readers disagree on whether /Decode applies to JPEG 2000
+        [b"JPXDecode"] if !image.dict.has(b"Decode") => {
+            decode_jpeg_2000(&image.content, width, height, channels)?
+        }
         _ if matches!(image.dict.get(b"BitsPerComponent"), Ok(Object::Integer(8))) => {
             let mut data = unpack(image)?;
             data.truncate(expected); // PDF readers ignore extra data, too
@@ -451,22 +457,25 @@ fn decode(image: &Stream, channels: usize) -> Option<Pixels> {
     (is_complete && (pixels.width, pixels.height) == (width, height)).then_some(pixels)
 }
 
-fn decode_jpeg_2000(jpeg: &[u8], channels: usize) -> Option<Pixels> {
+fn decode_jpeg_2000(jpeg: &[u8], width: usize, height: usize, channels: usize) -> Option<Pixels> {
     let settings = hayro_jpeg2000::DecodeSettings {
         strict: true,
         ..Default::default()
     };
     let image = hayro_jpeg2000::Image::new(jpeg, &settings).ok()?;
-    let mut context = hayro_jpeg2000::DecoderContext::default();
-    let decoded = image.decode(&mut context).ok()?;
-    if image.original_bit_depth() != 8 {
+    let size = (image.width() as usize, image.height() as usize);
+    // decoding can panic, take minutes or fill all memory at sizes that JPEG doesn't allow either
+    let is_too_large = width.max(height) > usize::from(u16::MAX);
+    if size != (width, height) || is_too_large || image.original_bit_depth() != 8 {
         return None;
     }
+    let mut context = hayro_jpeg2000::DecoderContext::default();
+    let data = image.decode(&mut context).ok()?.data_u8().ok()?;
     Some(Pixels {
-        width: image.width() as usize,
-        height: image.height() as usize,
+        width,
+        height,
         channels,
-        data: decoded.data_u8().ok()?,
+        data,
     })
 }
 
@@ -497,10 +506,12 @@ fn decode_jpeg(jpeg: &[u8], channels: usize) -> Option<Pixels> {
     })
 }
 
-// The lowest resolution of at least `scale` times the original's that keeps fine text and
-// lines. Small reductions blur more than they save, so they are skipped.
+/// Smaller reductions in resolution blur more than they save.
+const MAX_SCALE: f64 = 0.8;
+
+// The lowest resolution of at least `scale` times the original's that keeps fine text and lines.
 fn lower_resolution(pixels: Pixels, mut scale: f64, limits: &Limits) -> Option<Pixels> {
-    while scale < 0.8 {
+    while scale < MAX_SCALE {
         // seen at 1.5 times the target resolution, i.e. zoomed in, but not down to the grain
         let view = resize_by(&pixels, (1.5 * scale).min(0.75))?;
         let smaller = resize_by(&pixels, scale)?;
@@ -830,7 +841,7 @@ mod tests {
         let hex = hex.as_bytes().as_chunks::<2>().0.iter();
         let hex = hex.map(|byte| u8::from_str_radix(str::from_utf8(byte).unwrap(), 16).unwrap());
         let dict = dictionary! { "Width" => 8, "Height" => 8, "Filter" => "JPXDecode" };
-        let image = Stream::new(dict, hex.collect());
+        let mut image = Stream::new(dict, hex.collect());
         let pixel = |idx: u8| [idx % 8 * 32, idx / 8 * 32, idx % 8 * (idx / 8) * 4];
         let expected: Vec<u8> = (0..64).flat_map(pixel).collect();
         assert_eq!(decode(&image, 3).unwrap().data, expected);
@@ -838,6 +849,23 @@ mod tests {
             decode(&image, 1).is_none(),
             "colors don't match the color space"
         );
+        // the size is stored at bytes 8 and 24 (of the only tile), the bits per color at 42
+        for (case, bytes, at) in [
+            (
+                "absurd size",
+                &[0x7f, 255, 255, 255, 0x7f, 255, 255, 255][..],
+                &[8, 24][..],
+            ),
+            ("7 bits per color", &[6], &[42, 45, 48]),
+        ] {
+            let mut damaged = image.clone();
+            for &start in at {
+                damaged.content[start..start + bytes.len()].copy_from_slice(bytes);
+            }
+            assert!(decode(&damaged, 3).is_none(), "{case}");
+        }
+        image.dict.set("Decode", vec![1.into(), 0.into()]);
+        assert!(decode(&image, 3).is_none(), "readers disagree on /Decode");
     }
 
     #[test]

@@ -335,20 +335,17 @@ mod tests {
                 pixel.map(|value| value.saturating_sub(if edge { 4 } else { 0 }))
             };
             assert!(!verdict(limits, blocks), "JPEG block edges");
-            // same mean lightness and color, so only the lost lines give it away
-            let stripes = |_, y: usize, _| {
-                if (y / 2).is_multiple_of(2) {
-                    [120; 3]
-                } else {
-                    [150; 3]
-                }
-            };
-            let lines = changed(&picture(), stripes);
-            let blurred = changed(
-                &lines,
-                |x, y, pixel| if spot(x, y) { [135; 3] } else { pixel },
-            );
-            assert!(!looks_same(&lines, &blurred, limits), "lost lines");
+            // same mean lightness and color, so only the lost lines give it away. The second
+            // pair is equally light, so its lines differ only in color.
+            for [even, odd, mean] in [
+                [[120; 3], [150; 3], [135; 3]],
+                [[150; 3], [225, 121, 95], [192, 137, 122]],
+            ] {
+                let stripes = |_, y: usize, _| if (y / 2).is_multiple_of(2) { even } else { odd };
+                let lines = changed(&picture(), stripes);
+                let blurred = changed(&lines, |x, y, pixel| if spot(x, y) { mean } else { pixel });
+                assert!(!looks_same(&lines, &blurred, limits), "lost lines");
+            }
         }
     }
 

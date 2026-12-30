@@ -362,8 +362,11 @@ const MAX_SCALE: f64 = 0.8;
 fn lower_resolution(pixels: Pixels, mut scale: f64, limits: &Limits) -> Option<Pixels> {
     while scale < MAX_SCALE {
         // seen at 1.5 times the target resolution, i.e. zoomed in, but not down to the grain
-        let view = resize_by(&pixels, (1.5 * scale).min(0.75))?;
-        let smaller = resize_by(&pixels, scale)?;
+        let (view, smaller) = rayon::join(
+            || resize_by(&pixels, (1.5 * scale).min(0.75)),
+            || resize_by(&pixels, scale),
+        );
+        let (view, smaller) = (view?, smaller?);
         let enlarged = resize(&smaller, view.width, view.height)?;
         if visual::looks_same(&view, &enlarged, &limits.for_resizing()) {
             return Some(smaller);

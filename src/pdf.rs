@@ -197,8 +197,8 @@ fn strip_tags(doc: &mut Document) {
     }
 }
 
-/// Most pixels to work on at once unless a single image has more. Takes about 1 GB.
-const MAX_PIXELS: usize = 100_000_000;
+/// Most pixels to work on at once unless a single image has more. Takes up to 2 GB.
+const MAX_PIXELS: usize = 150_000_000;
 
 // Split items with these numbers of pixels into groups small enough to be worked on at once.
 fn batches<T>(mut items: Vec<(usize, T)>) -> Vec<Vec<T>> {
@@ -824,9 +824,9 @@ mod tests {
 
     #[test]
     fn few_large_images_are_worked_on_at_once() {
-        let millions = [0, 30, 150, 60, 0, 40, 99];
+        let millions = [0, 50, 200, 90, 0, 60, 149];
         let items = millions.map(|size| (size * 1_000_000, size));
-        let expected = [vec![150], vec![99], vec![60, 40], vec![30, 0, 0]];
+        let expected = [vec![200], vec![149], vec![90, 60], vec![50, 0, 0]];
         assert_eq!(batches(items.to_vec()), expected);
     }
 

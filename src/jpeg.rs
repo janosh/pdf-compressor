@@ -3,6 +3,8 @@
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 
+use rayon::prelude::*;
+
 use crate::images::decode_jpeg;
 
 /// Frequencies of 8x8 pixels in zigzag order, coarse to fine.
@@ -36,19 +38,18 @@ struct Frame {
 /// The same image in fewer bytes. None if the JPEG isn't baseline, is damaged or wouldn't shrink.
 pub fn repack(jpeg: &[u8]) -> Option<Vec<u8>> {
     let frame = read(jpeg)?;
-    let packed = write(&frame);
-    if packed.len() >= jpeg.len() {
-        return None;
-    }
     let channels = frame.components.len();
-    drop(frame); // decoding needs memory, too
-    // comparing hashes means that only one decoded image is in memory at a time
+    // comparing hashes needs less memory than keeping both decoded images
     let hash = |jpeg| {
         let mut hasher = DefaultHasher::new();
         decode_jpeg(jpeg, channels)?.data.hash(&mut hasher);
         Some(hasher.finish())
     };
-    (hash(jpeg)? == hash(&packed)?).then_some(packed)
+    // drops the frame when done, since decoding the result needs memory, too
+    let pack = move || write(&frame);
+    let (packed, before) = rayon::join(pack, || hash(jpeg));
+    let is_same = packed.len() < jpeg.len() && hash(&packed)? == before?;
+    is_same.then_some(packed)
 }
 
 impl Frame {
@@ -336,7 +337,8 @@ fn read_scan(
 // === Writing ===
 
 /// Takes a code table, a symbol to code with it, if any, and up to 16 plain bits and their number.
-type Emit<'a> = dyn FnMut(u8, Option<u8>, u16, u8) + 'a;
+trait Emit: FnMut(u8, Option<u8>, u16, u8) {}
+impl<T: FnMut(u8, Option<u8>, u16, u8)> Emit for T {}
 
 // The scans libjpeg uses: first coarse values without their last bits, then the missing bits.
 fn write(frame: &Frame) -> Vec<u8> {
@@ -345,26 +347,16 @@ fn write(frame: &Frame) -> Vec<u8> {
     segment(&mut out, 0xc2, &frame.header);
 
     let all: Vec<_> = (0..frame.components.len()).collect();
-    write_scan(&mut out, frame, &all, [0, 0], [0, 1], |emit| {
-        coarse(frame, &all, 1, emit);
-    });
-    let details = |out: &mut Vec<u8>, range, high, low| {
-        for &idx in &all {
-            write_scan(out, frame, &[idx], range, [high, low], |emit| {
-                fine(frame, idx, range, high > 0, low, emit);
-            });
-        }
-    };
-    for (range, high, low) in [([1, 5], 0, 2), ([6, 63], 0, 2), ([1, 63], 2, 1)] {
-        details(&mut out, range, high, low);
-    }
-    write_scan(&mut out, frame, &all, [0, 0], [1, 0], |emit| {
-        for (_, idx, block) in frame.order(&all) {
-            let last_bit = frame.components[idx].blocks[block][0] as u16 & 1;
-            emit(0, None, last_bit, 1);
-        }
-    });
-    details(&mut out, [1, 63], 1, 0);
+    let each = |range, bits| all.iter().map(move |&idx| (vec![idx], range, bits));
+    let mut scans = vec![(all.clone(), [0, 0], [0, 1])];
+    scans.extend(each([1, 5], [0, 2]));
+    scans.extend(each([6, 63], [0, 2]));
+    scans.extend(each([1, 63], [2, 1]));
+    scans.push((all.clone(), [0, 0], [1, 0]));
+    scans.extend(each([1, 63], [1, 0]));
+    let scans = scans.par_iter();
+    let scans = scans.map(|(scan, range, bits)| write_scan(frame, scan, *range, *bits));
+    out.extend(scans.collect::<Vec<_>>().concat());
     out.extend([0xff, 0xd9]);
     out
 }
@@ -380,7 +372,7 @@ fn size_of(value: u16) -> u8 {
 }
 
 // Average brightness or color of each block, as differences between neighbors.
-fn coarse(frame: &Frame, scan: &[usize], low: u8, emit: &mut Emit) {
+fn coarse(frame: &Frame, scan: &[usize], low: u8, emit: &mut impl Emit) {
     let mut last = [0; 4];
     for (_, idx, block) in frame.order(scan) {
         let value = i32::from(frame.components[idx].blocks[block][0]) >> low;
@@ -393,14 +385,14 @@ fn coarse(frame: &Frame, scan: &[usize], low: u8, emit: &mut Emit) {
 }
 
 /// Codes one scan of details, merging the ends of consecutive blocks.
-struct DetailCoder<'a, 'b> {
-    emit: &'a mut Emit<'b>,
+struct DetailCoder<'a, E> {
+    emit: &'a mut E,
     /// Blocks in a row with nothing left to code, and the last bits of values in them.
     n_ended: u16,
     ended_bits: Vec<bool>,
 }
 
-impl DetailCoder<'_, '_> {
+impl<E: Emit> DetailCoder<'_, E> {
     fn push(&mut self, symbol: Option<u8>, bits: u16, n_bits: u8) {
         (self.emit)(0, symbol, bits, n_bits);
     }
@@ -430,7 +422,7 @@ fn fine(
     [first, last]: [u8; 2],
     is_known: bool,
     low: u8,
-    emit: &mut Emit,
+    emit: &mut impl Emit,
 ) {
     let mut coder = DetailCoder {
         emit,
@@ -484,22 +476,37 @@ fn fine(
     coder.end_blocks();
 }
 
-// Calls `code` twice, to count symbols and then to write them, since a list of them can take
-// several times the memory of the image.
-fn write_scan(
-    out: &mut Vec<u8>,
-    frame: &Frame,
-    scan: &[usize],
-    [first, last]: [u8; 2],
-    [high, low]: [u8; 2],
-    code: impl Fn(&mut Emit),
-) {
-    let mut counts = [[0_u32; 256]; 2];
-    code(&mut |table, symbol, _, _| {
-        if let Some(symbol) = symbol {
-            counts[usize::from(table)][usize::from(symbol)] += 1;
+// What one scan stores. All but one of the bits above `high` were already written.
+fn code(frame: &Frame, scan: &[usize], range: [u8; 2], [high, low]: [u8; 2], emit: &mut impl Emit) {
+    if range != [0, 0] {
+        fine(frame, scan[0], range, high > 0, low, emit);
+    } else if high == 0 {
+        coarse(frame, scan, low, emit);
+    } else {
+        for (_, idx, block) in frame.order(scan) {
+            let last_bit = frame.components[idx].blocks[block][0] as u16 & 1;
+            emit(0, None, last_bit, 1);
         }
-    });
+    }
+}
+
+// Goes through the blocks twice, to count symbols and then to write them, since a list of them
+// can take several times the memory of the image.
+fn write_scan(frame: &Frame, scan: &[usize], range: [u8; 2], bits: [u8; 2]) -> Vec<u8> {
+    let ([first, last], [high, low]) = (range, bits);
+    let mut out = Vec::new();
+    let mut counts = [[0_u32; 256]; 2];
+    code(
+        frame,
+        scan,
+        range,
+        bits,
+        &mut |table, symbol: Option<u8>, _, _| {
+            if let Some(symbol) = symbol {
+                counts[usize::from(table)][usize::from(symbol)] += 1;
+            }
+        },
+    );
     let mut codes = [[(0_u16, 0_u8); 256]; 2];
     for (slot, counts) in counts.iter().enumerate() {
         if counts.iter().all(|&count| count == 0) {
@@ -516,7 +523,7 @@ fn write_scan(
             code <<= 1;
         }
         let slot = u8::from(first > 0) << 4 | slot as u8;
-        segment(out, 0xc4, &[&[slot], &n_codes[..], &symbols].concat());
+        segment(&mut out, 0xc4, &[&[slot], &n_codes[..], &symbols].concat());
     }
     let mut header = vec![scan.len() as u8];
     for &idx in scan {
@@ -524,29 +531,36 @@ fn write_scan(
         header.extend([frame.components[idx].id, table << 4]);
     }
     header.extend([first, last, high << 4 | low]);
-    segment(out, 0xda, &header);
+    segment(&mut out, 0xda, &header);
 
-    let (mut bits, mut n_bits) = (0_u64, 0);
+    let (mut buffer, mut n_buffered) = (0_u64, 0);
     let mut push = |value: u16, size: u8| {
-        bits = bits << size | u64::from(value);
-        n_bits += size;
-        while n_bits >= 8 {
-            n_bits -= 8;
-            let byte = (bits >> n_bits) as u8;
+        buffer = buffer << size | u64::from(value);
+        n_buffered += size;
+        while n_buffered >= 8 {
+            n_buffered -= 8;
+            let byte = (buffer >> n_buffered) as u8;
             out.push(byte);
             if byte == 0xff {
                 out.push(0); // tells data from markers
             }
         }
     };
-    code(&mut |table, symbol, bits, n_bits| {
-        if let Some(symbol) = symbol {
-            let (code, length) = codes[usize::from(table)][usize::from(symbol)];
-            push(code, length);
-        }
-        push(bits, n_bits);
-    });
+    code(
+        frame,
+        scan,
+        range,
+        bits,
+        &mut |table, symbol: Option<u8>, bits, n_bits| {
+            if let Some(symbol) = symbol {
+                let (code, length) = codes[usize::from(table)][usize::from(symbol)];
+                push(code, length);
+            }
+            push(bits, n_bits);
+        },
+    );
     push(0x7f, 7); // completes the last byte, the rest is dropped
+    out
 }
 
 // The best code for symbols that occur this often: how many have each length from 1 to 16 bits,

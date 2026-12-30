@@ -356,7 +356,9 @@ fn write(frame: &Frame) -> Vec<u8> {
     scans.extend(each([1, 63], [1, 0]));
     let scans = scans.par_iter();
     let scans = scans.map(|(scan, range, bits)| write_scan(frame, scan, *range, *bits));
-    out.extend(scans.collect::<Vec<_>>().concat());
+    for scan in scans.collect::<Vec<_>>() {
+        out.extend(scan);
+    }
     out.extend([0xff, 0xd9]);
     out
 }

@@ -145,7 +145,8 @@ fn files_that_cannot_be_compressed_safely_are_refused() {
     // nested in its form field and the list of fields, as some tools write it
     let signature = dictionary! { "ByteRange" => vec![0.into(), 9.into()] };
     let field = dictionary! { "FT" => "Sig", "V" => signature };
-    doc.add_object(dictionary! { "Fields" => vec![field.into()] });
+    let form = doc.add_object(dictionary! { "Fields" => vec![field.into()] });
+    doc.catalog_mut().unwrap().set("AcroForm", form);
     doc.save(&signed).unwrap();
     let (cut_off, fake) = (tmp.join("cut-off.pdf"), tmp.join("fake.pdf"));
     fs::write(&cut_off, &fs::read(common::DUMMY_PDF).unwrap()[..9000]).unwrap();

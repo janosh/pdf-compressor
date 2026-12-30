@@ -114,7 +114,7 @@ fn to_lab(pixels: &[u8], width: usize, channels: usize) -> Lab {
 
 fn halved(lab: &Lab) -> Lab {
     lab.each_ref().map(|plane| {
-        let (width, height) = ((plane.width / 2).max(1), (plane.height / 2).max(1));
+        let (width, height) = (plane.width.div_ceil(2), plane.height.div_ceil(2));
         let at = |x: usize, y: usize| {
             plane.data[y.min(plane.height - 1) * plane.width + x.min(plane.width - 1)]
         };

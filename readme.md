@@ -33,7 +33,7 @@ pdf-compressor -i report.pdf       # replace original (moved to the system trash
 pdf-compressor --images 150dpi scan.pdf # much smaller if the PDF contains large images
 ```
 
-All inputs are validated (output paths, stats file type, file existence) before anything is compressed. A file that can't be compressed is reported and left untouched while the others go on. That includes damaged PDFs and digitally signed ones, whose signature would become invalid.
+All inputs are validated (output paths, stats file type, file existence) before anything is compressed. A file that can't be compressed is reported and left untouched while the others go on. (If `-i` can't move the result into place, the original is in the trash.) That includes damaged PDFs and digitally signed ones, whose signature would become invalid.
 
 ## Options
 
@@ -51,7 +51,7 @@ All inputs are validated (output paths, stats file type, file existence) before 
 
 ## How it works
 
-Lossless compression repacks all compressed data at the highest level, stores repeated content such as logos and fonts only once and drops data no page refers to. Black-and-white images such as faxes and scans are stored as JBIG2, keeping every pixel. JBIG2's "similar letters" mode, which has made scanners swap digits, is never used.
+Lossless compression repacks text, fonts, graphics and uncompressed data at the highest level, stores repeated content such as logos and fonts only once and drops data no page refers to. Black-and-white images such as faxes and scans are stored as JBIG2 where that's smaller, keeping every pixel. JBIG2's "similar letters" mode, which has made scanners swap digits, is never used.
 
 With `--images`, images shown at a higher resolution than the target are scaled down, then saved as JPEG at the lowest quality that still looks like the scaled image. That's decided per image by comparing small patches in a perceptual color space at two zoom levels, checking for lost detail, shifted colors and noise in smooth areas. The worst patch counts, so one blurred label or washed-out line is enough to reject a quality level. A similar, more tolerant check keeps the resolution higher where scaling down to the target would blur fine text or lines. Black-and-white images are never scaled down.
 

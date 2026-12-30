@@ -23,7 +23,7 @@ jpeg-encoder = "0.7"
 lopdf = { version = "0.48", default-features = false, features = ["rayon"] }
 rayon = "1"
 trash = "5"
-zune-jpeg = "0.5"
+zune-jpeg = "0.5.17" # first to read YCCK
 
 [lints.rust]
 unsafe_code = "forbid"

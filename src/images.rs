@@ -280,13 +280,13 @@ pub struct Pixels {
     pub data: Vec<u8>,
 }
 
-enum Colors<'a> {
+pub enum Colors<'a> {
     Direct(usize),
     /// Base color space, its channel count and the palette in it.
     Palette(&'a Object, usize, Vec<u8>),
 }
 
-fn colors<'a>(doc: &'a Document, space: &'a Object) -> Option<Colors<'a>> {
+pub fn colors<'a>(doc: &'a Document, space: &'a Object) -> Option<Colors<'a>> {
     let space = resolve(doc, Some(space))?;
     if let Ok(name) = space.as_name() {
         return match name {
@@ -402,7 +402,7 @@ fn shrink_mask(doc: &Document, mask: &Stream, scale: f64, limits: &Limits) -> Op
     let width = original.width;
     let pixels = lower_resolution(original, scale, limits)?;
     let data = deflate(&pixels.data);
-    if pixels.width == width || data.len() >= mask.content.len() {
+    if pixels.width == width || data.len() * 10 > mask.content.len() * 9 {
         return None;
     }
     let mut dict = mask.dict.clone();
@@ -420,7 +420,8 @@ fn rebuild(mut dict: Dictionary, pixels: &Pixels, content: Vec<u8>) -> Stream {
 
 fn decode(image: &Stream, channels: usize) -> Option<Pixels> {
     let (width, height) = dimensions(&image.dict)?;
-    let mut pixels = match image.filters().unwrap_or_default()[..] {
+    let expected = width * height * channels;
+    let pixels = match image.filters().unwrap_or_default()[..] {
         // /DecodeParms may override how the JPEG stores colors
         [b"DCTDecode"] if !image.dict.has(b"DecodeParms") => decode_jpeg(&image.content, channels)?,
         [b"FlateDecode", b"DCTDecode"] if !image.dict.has(b"DecodeParms") => {
@@ -431,14 +432,18 @@ fn decode(image: &Stream, channels: usize) -> Option<Pixels> {
             width,
             height,
             channels,
-            data: unpack(image)?,
+            data: {
+                let mut data = unpack(image)?;
+                // some writers end the data with a line break
+                if data.len() < expected + 3 {
+                    data.truncate(expected);
+                }
+                data
+            },
         },
         _ => return None,
     };
-    let expected = width * height * channels;
-    // some writers end the data with a line break
-    let is_complete = (expected..expected + 3).contains(&pixels.data.len());
-    pixels.data.truncate(expected);
+    let is_complete = pixels.data.len() == expected;
     (is_complete && (pixels.width, pixels.height) == (width, height)).then_some(pixels)
 }
 

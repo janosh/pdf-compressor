@@ -7,7 +7,7 @@ use hayro_jbig2::Page;
 use lopdf::{Dictionary, Document, Object, Stream};
 use rayon::prelude::*;
 
-use crate::images::{dimensions, resolve};
+use crate::images::{Colors, colors, dimensions, resolve};
 use crate::pdf::unpack;
 
 /// One byte per pixel, 1 where JBIG2 stores a set bit, i.e. where the PDF's own value is 0.
@@ -49,7 +49,7 @@ fn decode(doc: &Document, image: &Stream) -> Option<Bitmap> {
     let (width, height) = dimensions(dict).filter(|(width, height)| {
         width
             .checked_mul(*height)
-            .is_some_and(|size| size <= 1 << 28)
+            .is_some_and(|size| size <= 150_000_000)
     })?;
     let first = |key| match resolve(doc, dict.get(key).ok())? {
         Object::Array(items) if items.len() == 1 => resolve(doc, items.first()),
@@ -65,6 +65,14 @@ fn decode(doc: &Document, image: &Stream) -> Option<Bitmap> {
         let depth = dict.get(b"BitsPerComponent").and_then(Object::as_i64);
         let is_jbig2 = filter == Some(b"JBIG2Decode"); // hardly gets smaller
         if is_jbig2 || depth.unwrap_or(if is_mask { 1 } else { 8 }) != 1 {
+            return None;
+        }
+        let has_one_channel = is_mask
+            || matches!(
+                colors(doc, dict.get(b"ColorSpace").ok()?)?,
+                Colors::Direct(1) | Colors::Palette(..)
+            );
+        if !has_one_channel {
             return None;
         }
         let data = unpack(image)?;
@@ -406,18 +414,23 @@ mod tests {
         let rows: Vec<u8> = (0..200 * 25)
             .map(|idx| (idx / 25 * 7 % 256) as u8)
             .collect();
-        let size = || dictionary! { "Width" => 200, "Height" => 200, "Decode" => vec![1.into(), 0.into()] };
-        let with = |key: &str, value: Object| {
-            let mut dict = size();
-            dict.set(key, value);
-            dict
-        };
-        for (dict, is_replaced) in [
-            (with("BitsPerComponent", 1.into()), true),
-            (with("ImageMask", true.into()), true),
-            (with("BitsPerComponent", 8.into()), false),
-            (size(), false),
+        let palette = Object::string_literal([0, 0, 0, 9, 9, 9]);
+        let palette = vec!["Indexed".into(), "DeviceRGB".into(), 1.into(), palette];
+        let (gray, rgb) = (Object::from("DeviceGray"), Object::from("DeviceRGB"));
+        for (space, depth, is_mask, is_replaced) in [
+            (Some(gray.clone()), 1, false, true),
+            (Some(palette.into()), 1, false, true),
+            (None, 1, true, true),
+            (Some(rgb), 1, false, false),
+            (Some(gray), 8, false, false),
         ] {
+            let mut dict = dictionary! {
+                "Width" => 200, "Height" => 200, "BitsPerComponent" => depth,
+                "ImageMask" => is_mask, "Decode" => vec![1.into(), 0.into()],
+            };
+            if let Some(space) = space {
+                dict.set("ColorSpace", space);
+            }
             let mut doc = Document::new();
             let before = image(dict, rows.clone());
             let id = doc.add_object(before.clone());

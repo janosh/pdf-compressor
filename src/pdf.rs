@@ -57,6 +57,10 @@ pub fn compress(pdf: &[u8], options: &Options) -> Result<Vec<u8>> {
     });
     merge_duplicate_streams(&mut doc);
     doc.prune_objects();
+    for key in ["Length", "DecodeParms"] {
+        // stray entries would mix with those of the object table, which shares its dictionary
+        doc.trailer.remove(key.as_bytes());
+    }
 
     let mut out = Vec::new();
     let save = SaveOptions::builder()
@@ -126,6 +130,9 @@ fn strip_tags(doc: &mut Document) {
     }
 }
 
+/// Streams that unpack to more bytes stay as they are, a few kB can be made to fill all memory.
+const MAX_SIZE: usize = 1 << 30;
+
 pub fn deflate(data: &[u8]) -> Vec<u8> {
     let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
     encoder
@@ -149,13 +156,14 @@ pub fn unpack(stream: &Stream) -> Option<Vec<u8>> {
     if settings.into_iter().flatten().any(has_reference) {
         return None;
     }
-    stream.decompressed_content().ok()
+    stream.decompressed_content_with_limit(MAX_SIZE).ok()
 }
 
 pub fn inflate(data: &[u8]) -> Option<Vec<u8>> {
     let mut inflated = Vec::new();
-    let result = ZlibDecoder::new(data).read_to_end(&mut inflated);
-    result.ok().map(|_| inflated)
+    let mut decoder = ZlibDecoder::new(data).take(MAX_SIZE as u64 + 1);
+    let size = decoder.read_to_end(&mut inflated).ok()?;
+    (size <= MAX_SIZE).then_some(inflated)
 }
 
 // Recompress a stream's data if that makes it smaller. Damaged data is left as it is.
@@ -221,6 +229,7 @@ fn merge_duplicate_streams(doc: &mut Document) {
 #[cfg(test)]
 mod tests {
     use lopdf::dictionary;
+    use lopdf::xref::XrefType;
 
     use super::*;
 
@@ -229,6 +238,15 @@ mod tests {
         strip_tags: false,
         password: None,
     };
+
+    // Lenient loading would repair damage done by compressing.
+    fn load(pdf: &[u8]) -> lopdf::Result<Document> {
+        let strict = LoadOptions {
+            strict: true,
+            ..Default::default()
+        };
+        Document::load_mem_with_options(pdf, strict)
+    }
 
     // One page showing two copies of the same logo, tagged for screen readers.
     fn tagged_pdf() -> Vec<u8> {
@@ -280,9 +298,7 @@ mod tests {
             pdf.len(),
             small.len()
         );
-        let (before, after) = [&pdf, &small]
-            .map(|pdf| Document::load_mem(pdf).unwrap())
-            .into();
+        let (before, after) = [&pdf, &small].map(|pdf| load(pdf).unwrap()).into();
         let images = |doc: &Document| -> Vec<Vec<u8>> {
             let images = doc
                 .objects
@@ -319,7 +335,7 @@ mod tests {
                 },
             )
             .unwrap();
-            let doc = Document::load_mem(&small).unwrap();
+            let doc = load(&small).unwrap();
             let page = doc.get_dictionary(doc.get_pages()[&1]).unwrap();
             assert_eq!(page.has(b"StructParents"), !strip_tags);
             for key in ["StructTreeRoot", "MarkInfo"] {
@@ -402,17 +418,29 @@ mod tests {
 
     #[test]
     fn object_table_is_compressed_and_still_readable() {
-        let mut doc = Document::load_mem(&tagged_pdf()).unwrap();
+        let mut doc = load(&tagged_pdf()).unwrap();
         let notes: Vec<_> = (0..3000)
             .map(|idx| Object::Reference(doc.add_object(idx)))
             .collect();
         doc.catalog_mut().unwrap().set("Notes", notes);
+        // stray entries must not displace those that follow
+        let mut trailer = dictionary! { "Length" => 1, "DecodeParms" => dictionary! {} };
+        trailer.extend(&doc.trailer);
+        doc.trailer = trailer;
+        doc.reference_table.cross_reference_type = XrefType::CrossReferenceTable;
         let mut pdf = Vec::new();
         doc.save_to(&mut pdf).unwrap();
         let small = compress(&pdf, &LOSSLESS).unwrap();
         // the objects take about 25 kB, an uncompressed table would add 21 kB
         assert!(small.len() < 30_000, "{}", small.len());
-        let after = Document::load_mem(&small).unwrap();
+        // lopdf repairs a table that lacks its root or has two settings, other readers don't
+        let table = small.windows(5).rposition(|part| part == b"/XRef").unwrap();
+        let start = small[..table].windows(4).rposition(|part| part == b" obj");
+        let table = String::from_utf8_lossy(&small[start.unwrap()..]);
+        for entry in ["/Root ", "/DecodeParms", "/Length "] {
+            assert_eq!(table.matches(entry).count(), 1, "{entry}");
+        }
+        let after = load(&small).unwrap();
         let notes = after.catalog().unwrap().get(b"Notes").unwrap();
         for (idx, note) in notes.as_array().unwrap().iter().enumerate() {
             let note = after.get_object(note.as_reference().unwrap()).unwrap();

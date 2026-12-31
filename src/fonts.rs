@@ -4,7 +4,7 @@
 //! Follows Adobe's "Type 1 Font Format" and technical notes 5176 (CFF) and 5177 (Type 2
 //! charstrings). Fonts with anything unusual stay as they are.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use lopdf::{Document, Object, Stream, dictionary};
 
@@ -12,9 +12,16 @@ use crate::pdf::{Progress, deflate, map_streams, unpack};
 
 /// Replace Type 1 fonts that are smaller as CFF.
 pub fn shrink(doc: &mut Document, progress: Progress) {
+    let file = |object: &Object| {
+        let file = object.as_dict().ok()?.get(b"FontFile").ok()?;
+        file.as_reference().ok()
+    };
+    let files: HashSet<_> = doc.objects.values().filter_map(file).collect();
+    // TrueType fonts have this, too
     let is_font = |stream: &Stream| stream.dict.has(b"Length1");
     let fonts = map_streams(doc, "repacking fonts", progress, is_font, |id, stream| {
-        let data = deflate(&convert(&unpack(stream)?)?);
+        let font = files.contains(&id).then(|| unpack(stream))??;
+        let data = deflate(&convert(&font)?);
         (data.len() < stream.content.len()).then_some((id, data))
     });
     let add = |(id, data)| {
@@ -23,9 +30,8 @@ pub fn shrink(doc: &mut Document, progress: Progress) {
     };
     let fonts: HashMap<_, _> = fonts.into_iter().map(add).collect();
     for object in doc.objects.values_mut() {
-        if let Ok(descriptor) = object.as_dict_mut()
-            && let Ok(old) = descriptor.get(b"FontFile").and_then(Object::as_reference)
-            && let Some(new) = fonts.get(&old)
+        if let Some(new) = file(object).and_then(|old| fonts.get(&old))
+            && let Ok(descriptor) = object.as_dict_mut()
         {
             descriptor.remove(b"FontFile");
             descriptor.set("FontFile3", *new);

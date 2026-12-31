@@ -82,7 +82,7 @@ pub fn compress(pdf: &[u8], options: &Options) -> Result<(Vec<u8>, Report)> {
     let about = doc.catalog().and_then(|catalog| catalog.get(b"Metadata"));
     let about = about.and_then(Object::as_reference).ok();
     let repack = |id, stream: &Stream| {
-        let new = repack(stream).filter(|_| Some(id) != about)?;
+        let new = (Some(id) != about).then(|| repack(stream))??;
         Some((id, Object::Stream(new)))
     };
     let repacked = map_streams(&doc, "repacking", progress, |_| true, repack);
@@ -547,6 +547,12 @@ mod tests {
         let small = compress(&pdf, &LOSSLESS).unwrap().0;
         let contains = |text: &[u8]| small.windows(text.len()).any(|part| part == text);
         assert!(contains(b"about the PDF") && !contains(b"about the page"));
+        let doc = load(&small).unwrap();
+        let is_kept = |object: &Object| {
+            let data = object.as_stream().ok().and_then(unpack);
+            data.is_some_and(|data| data.starts_with(b"about the page"))
+        };
+        assert!(doc.objects.values().any(is_kept));
     }
 
     #[test]
@@ -904,7 +910,11 @@ mod tests {
         for &images in ImageMode::value_variants() {
             let options = Options { images, ..LOSSLESS };
             let small = compress(&pdf, &options).unwrap().0;
-            assert!(small.windows(6).any(|part| part == b"Type1C"));
+            let is_converted = |object: &Object| {
+                let dict = object.as_dict();
+                dict.is_ok_and(|dict| dict.has(b"FontFile3") && !dict.has(b"FontFile"))
+            };
+            assert!(load(&small).unwrap().objects.values().any(is_converted));
             let after = render(small);
             assert_eq!(after.len(), before.len());
             let diffs = before.iter().zip(&after).map(|(a, b)| a.abs_diff(*b));

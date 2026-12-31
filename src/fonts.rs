@@ -1,5 +1,6 @@
 //! Converts Type 1 fonts, which LaTeX embeds, to CFF. Both store the same outlines and hints, but
-//! Type 1 encrypts them, which keeps them from being compressed.
+//! Type 1 encrypts them, which keeps them from being compressed. TrueType fonts lose the parts that
+//! PDF readers don't use.
 //!
 //! Follows Adobe's "Type 1 Font Format" and technical notes 5176 (CFF) and 5177 (Type 2
 //! charstrings). Fonts with anything unusual stay as they are.
@@ -10,33 +11,93 @@ use lopdf::{Document, Object, Stream, dictionary};
 
 use crate::pdf::{Progress, deflate, map_streams, unpack};
 
-/// Replace Type 1 fonts that are smaller as CFF.
+/// Shrink embedded Type 1 and TrueType fonts.
 pub fn shrink(doc: &mut Document, progress: Progress) {
-    let file = |object: &Object| {
-        let file = object.as_dict().ok()?.get(b"FontFile").ok()?;
+    let file = |object: &Object, key: &[u8]| {
+        let file = object.as_dict().ok()?.get(key).ok()?;
         file.as_reference().ok()
     };
-    let files: HashSet<_> = doc.objects.values().filter_map(file).collect();
-    // TrueType fonts have this, too
-    let is_font = |stream: &Stream| stream.dict.has(b"Length1");
-    let fonts = map_streams(doc, "repacking fonts", progress, is_font, |id, stream| {
-        let font = files.contains(&id).then(|| unpack(stream))??;
-        let data = deflate(&convert(&font)?);
-        (data.len() < stream.content.len()).then_some((id, data))
-    });
-    let add = |(id, data)| {
-        let dict = dictionary! { "Subtype" => "Type1C", "Filter" => "FlateDecode" };
-        (id, doc.add_object(Stream::new(dict, data)))
+    let files = |key: &[u8]| -> HashSet<_> {
+        let files = doc.objects.values().filter_map(|object| file(object, key));
+        files.collect()
     };
-    let fonts: HashMap<_, _> = fonts.into_iter().map(add).collect();
+    let (type_1, true_type) = (files(b"FontFile"), files(b"FontFile2"));
+    let repack = |id, stream: &Stream| {
+        let font = if type_1.contains(&id) {
+            convert(&unpack(stream)?)?
+        } else if true_type.contains(&id) {
+            drop_unused_tables(&unpack(stream)?)?
+        } else {
+            return None;
+        };
+        let data = deflate(&font);
+        (data.len() < stream.content.len()).then_some((id, font.len(), data))
+    };
+    let fonts = map_streams(doc, "repacking fonts", progress, |_| true, repack);
+    let mut converted = HashMap::new();
+    for (id, len, data) in fonts {
+        if type_1.contains(&id) {
+            let dict = dictionary! { "Subtype" => "Type1C", "Filter" => "FlateDecode" };
+            converted.insert(id, doc.add_object(Stream::new(dict, data)));
+        } else if let Some(Object::Stream(font)) = doc.objects.get_mut(&id) {
+            font.dict.remove(b"DecodeParms");
+            font.dict.set("Filter", "FlateDecode");
+            font.dict.set("Length1", len as i64);
+            font.set_content(data);
+        }
+    }
     for object in doc.objects.values_mut() {
-        if let Some(new) = file(object).and_then(|old| fonts.get(&old))
+        if let Some(new) = file(object, b"FontFile").and_then(|old| converted.get(&old))
             && let Ok(descriptor) = object.as_dict_mut()
         {
             descriptor.remove(b"FontFile");
             descriptor.set("FontFile3", *new);
         }
     }
+}
+
+// === TrueType ===
+
+/// Tables for typing text, such as kerning, names and signatures. PDFs store the position of each
+/// glyph instead.
+const UNUSED_TABLES: [&[u8]; 6] = [b"DSIG", b"GPOS", b"MATH", b"Zapf", b"kern", b"name"];
+
+// None if there are no such tables or the font is damaged.
+fn drop_unused_tables(font: &[u8]) -> Option<Vec<u8>> {
+    let n_tables = u16::from_be_bytes(*font.get(4..6)?.as_array()?);
+    let entries = font.get(12..12 + 16 * usize::from(n_tables))?;
+    let mut entries = entries.as_chunks::<16>().0.to_vec();
+    entries.retain(|entry| !UNUSED_TABLES.contains(&&entry[..4]));
+    let n_kept = entries.len() as u16;
+    // real fonts have about 20 tables
+    if n_kept == n_tables || n_tables > 999 {
+        return None;
+    }
+    // for finding tables by bisection
+    let n_steps = n_kept.checked_ilog2()? as u16;
+    let covered = 16 << n_steps;
+    let mut out = font[..4].to_vec();
+    for number in [n_kept, covered, n_steps, 16 * n_kept - covered] {
+        out.extend(number.to_be_bytes());
+    }
+    let mut tables = Vec::new();
+    for mut entry in entries {
+        let [start, len] = [8, 12].map(|at| {
+            let number = entry[at..at + 4].as_array().expect("4 bytes");
+            u32::from_be_bytes(*number) as usize
+        });
+        let position = (12 + 16 * usize::from(n_kept) + tables.len()) as u32;
+        entry[8..12].copy_from_slice(&position.to_be_bytes());
+        out.extend(entry);
+        tables.extend(font.get(start..start + len)?);
+        tables.resize(tables.len().next_multiple_of(4), 0);
+        // tables may share data, which would be repeated here
+        if tables.len() > font.len() {
+            return None;
+        }
+    }
+    out.extend(tables);
+    Some(out)
 }
 
 // === Type 1 parser ===
@@ -711,7 +772,7 @@ pub mod tests {
         500 vlineto -40 hlineto 100 hmoveto 40 hlineto 500 vlineto -40 hlineto \
         closepath endchar";
 
-    fn contains(font: &[u8], data: &[u8]) -> bool {
+    pub fn contains(font: &[u8], data: &[u8]) -> bool {
         font.windows(data.len()).any(|part| part == data)
     }
 
@@ -746,6 +807,55 @@ pub mod tests {
     /// Shows an A for the codes of A and C, bars for B.
     pub fn type_1_font() -> Vec<u8> {
         font_with(B, &["copy".into()])
+    }
+
+    #[test]
+    fn only_unused_tables_of_true_type_fonts_are_dropped() {
+        let font = |tables: &[(&[u8], &[u8])]| {
+            // number of tables, then as powers of 2 and what's left
+            let start: &[u8] = match tables.len() {
+                3 => b"\0\x01\0\0\0\x03\0\x20\0\x01\0\x10",
+                _ => b"\0\x01\0\0\0\x05\0\x40\0\x02\0\x10",
+            };
+            let (mut entries, mut data) = (start.to_vec(), Vec::new());
+            for (name, table) in tables {
+                let position = 12 + 16 * tables.len() + data.len();
+                entries.extend([*name, b"sums"].concat());
+                for number in [position, table.len()] {
+                    entries.extend((number as u32).to_be_bytes());
+                }
+                data.extend(*table);
+                data.resize(data.len().next_multiple_of(4), 0);
+            }
+            [entries, data].concat()
+        };
+        let [glyf, head, maxp]: [(&[u8], &[u8]); 3] =
+            [(b"glyf", b"shapes"), (b"head", b"size"), (b"maxp", b"3")];
+        let full = font(&[(b"GPOS", &[7; 999]), glyf, head, maxp, (b"name", b"Test")]);
+        let small = font(&[glyf, head, maxp]);
+        assert_eq!(drop_unused_tables(&full), Some(small.clone()));
+        assert_eq!(drop_unused_tables(&small), None);
+        for length in 0..full.len() - 8 {
+            assert_eq!(drop_unused_tables(&full[..length]), None, "{length}");
+        }
+
+        let mut shared = full.clone();
+        for entry in shared[12..12 + 4 * 16].as_chunks_mut::<16>().0 {
+            entry[8..].copy_from_slice(&[0, 0, 0, 92, 0, 0, 3, 231]); // the first table's 999 bytes
+        }
+        assert_eq!(drop_unused_tables(&shared), None);
+        let mut many = b"\0\x01\0\0\xff\xff\0\0\0\0\0\0".to_vec();
+        many.extend(b"name\0\0\0\0\0\0\0\0\0\0\0\0glyf\0\0\0\0\0\0\0\0\0\0\0\0".repeat(40_000));
+        assert_eq!(drop_unused_tables(&many), None);
+
+        let mut doc = Document::new();
+        let file = doc.add_object(Stream::new(dictionary! { "Length1" => 1 }, full));
+        doc.add_object(dictionary! { "FontFile2" => file });
+        shrink(&mut doc, &|_, _| {});
+        let file = doc.get_object(file).unwrap().as_stream().unwrap();
+        assert_eq!(unpack(file).unwrap(), small);
+        let len = file.dict.get(b"Length1").unwrap();
+        assert_eq!(len, &Object::Integer(small.len() as i64));
     }
 
     #[test]

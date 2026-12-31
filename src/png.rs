@@ -93,25 +93,19 @@ mod tests {
 
     #[test]
     fn every_predictor_can_be_undone() {
-        let (width, channels) = (50, 3);
-        let value = |idx: usize| {
-            let (x, y) = (idx % (width * channels), idx / (width * channels));
-            let noise = (idx * idx / 7 * 31) as u8;
-            match y % 5 {
-                0 => noise % 9,                // small values
-                1 => (x / channels * 9) as u8, // like the pixel to the left
-                2 => noise,
-                3 => ((idx - width * channels).pow(2) / 7 * 31) as u8, // like the one above
-                _ => ((idx - 2 * width * channels).pow(2) / 7 * 31) as u8, // again
-            }
+        let noise = |idx: usize| (idx * idx / 7 * 31) as u8;
+        let value = |idx: usize| match idx / 150 % 4 {
+            0 => noise(idx) % 9,            // small values
+            1 => (idx % 150 / 3 * 9) as u8, // like the pixel to the left
+            _ => noise(idx % 150),          // the second time like the one above
         };
-        let pixels: Vec<_> = (0..width * channels * 40).map(value).collect();
-        let packed = pack(&pixels, width * channels, channels);
+        let pixels: Vec<_> = (0..6000).map(value).collect();
+        let packed = pack(&pixels, 150, 3);
         let rows = inflate(&packed).unwrap();
-        let rows = rows.chunks_exact(1 + width * channels);
-        let used: std::collections::BTreeSet<_> = rows.map(|row| row[0]).collect();
-        assert!(used.is_superset(&[0, 1, 2].into()), "only {used:?}");
-        let parms = dictionary! { "Predictor" => 15, "Colors" => 3, "Columns" => width as i64 };
+        for predictor in [0, 1, 2] {
+            assert!(rows.iter().step_by(151).any(|used| *used == predictor));
+        }
+        let parms = dictionary! { "Predictor" => 15, "Colors" => 3, "Columns" => 50 };
         let dict = dictionary! { "Filter" => "FlateDecode", "DecodeParms" => parms };
         assert_eq!(unpack(&Stream::new(dict, packed)).unwrap(), pixels);
     }

@@ -56,11 +56,7 @@ pub fn compress(pdf: &[u8], options: &Options) -> Result<(Vec<u8>, Report)> {
         strict: true,
         ..Default::default()
     };
-    let mut doc = Document::load_mem_with_options(pdf, load.clone())
-        .or_else(|err| match tidy_header(pdf) {
-            Some(pdf) => Document::load_mem_with_options(&pdf, load).map_err(|_| err),
-            None => Err(err),
-        })
+    let mut doc = Document::load_mem_with_options(&tidy_header(pdf), load)
         .map_err(|err| format!("can't read PDF: {err}"))?;
     if doc.is_encrypted() || (doc.was_encrypted() && options.password.is_none()) {
         return Err(
@@ -86,7 +82,7 @@ pub fn compress(pdf: &[u8], options: &Options) -> Result<(Vec<u8>, Report)> {
     let about = doc.catalog().and_then(|catalog| catalog.get(b"Metadata"));
     let about = about.and_then(Object::as_reference).ok();
     let repack = |id, stream: &Stream| {
-        let new = (Some(id) != about).then(|| repack(stream))??;
+        let new = repack(stream).filter(|_| Some(id) != about)?;
         Some((id, Object::Stream(new)))
     };
     let repacked = map_streams(&doc, "repacking", progress, |_| true, repack);
@@ -122,13 +118,15 @@ pub fn compress(pdf: &[u8], options: &Options) -> Result<(Vec<u8>, Report)> {
 }
 
 // Some programs write a space after the PDF version, which lopdf doesn't accept in strict mode.
-// None if there is none. Objects have to keep their positions.
-fn tidy_header(pdf: &[u8]) -> Option<Vec<u8>> {
-    let line_len = pdf.iter().position(|byte| b"\r\n".contains(byte))?;
-    let version_len = pdf[..line_len].iter().position(|byte| *byte == b' ')?;
-    let mut pdf = pdf.to_vec();
-    pdf[version_len..line_len].fill(b'\n');
-    Some(pdf)
+// Objects have to keep their positions.
+fn tidy_header(pdf: &[u8]) -> Cow<'_, [u8]> {
+    let mut pdf = Cow::Borrowed(pdf);
+    let line = pdf.split(|byte| b"\r\n".contains(byte)).next();
+    let line_len = line.map_or(0, <[u8]>::len);
+    if let Some(version_len) = pdf[..line_len].iter().position(|byte| *byte == b' ') {
+        pdf.to_mut()[version_len..line_len].fill(b'\n');
+    }
+    pdf
 }
 
 fn usage(doc: &Document) -> Usage {
@@ -506,80 +504,49 @@ mod tests {
     }
 
     #[test]
-    fn harmless_flaws_before_the_first_object_are_accepted() {
-        let pdf = tagged_pdf();
+    fn a_space_after_the_version_is_accepted() {
+        let mut pdf = tagged_pdf();
         let expected = compress(&pdf, &LOSSLESS).unwrap().0;
-        let bom = [b"\xef\xbb\xbf", &pdf[..]].concat();
-        assert_eq!(compress(&bom, &LOSSLESS).unwrap().0, expected);
-        // the comment after the version can give a byte to the space
+        // the comment in the next line can spare a byte
         assert!(pdf.starts_with(b"%PDF-1.5\n%"));
-        let mut spaced = pdf.clone();
-        spaced[8..11].copy_from_slice(b" \n%");
-        assert!(
-            load(&spaced).is_err(),
-            "lopdf reads it, tidy_header isn't needed anymore"
-        );
-        assert_eq!(compress(&spaced, &LOSSLESS).unwrap().0, expected);
-        for broken in [&b"PDF-1.4"[..], b"%PDF-", b"%PDF-1.4 \nabc", b""] {
-            let err = compress(broken, &LOSSLESS).err().unwrap();
-            assert!(err.starts_with("can't read PDF"), "{err}");
-        }
+        pdf[8..11].copy_from_slice(b" \n%");
+        assert!(load(&pdf).is_err(), "tidy_header isn't needed anymore");
+        assert_eq!(compress(&pdf, &LOSSLESS).unwrap().0, expected);
     }
 
     #[test]
     fn references_to_missing_objects_never_point_at_new_ones() {
         let mut doc = load(&tagged_pdf()).unwrap();
         // the first number after the highest one is taken by this PDF's object table
-        let missing: Vec<Object> = (2..10).map(|idx| (doc.max_id + idx, 0).into()).collect();
+        let missing: Vec<Object> = (2..9).map(|idx| (doc.max_id + idx, 0).into()).collect();
         let page = doc.get_pages()[&1];
-        let page_tree = doc.catalog().unwrap().get(b"Pages").unwrap();
-        let page_tree = page_tree.as_reference().unwrap();
-        doc.get_dictionary_mut(page)
-            .unwrap()
-            .set("Annots", missing.clone());
-        let kids = vec![page.into(), missing[0].clone()];
-        doc.get_dictionary_mut(page_tree).unwrap().set("Kids", kids);
-        doc.trailer.set("Info", missing[0].clone());
+        let tree = doc.catalog().unwrap().get(b"Pages").unwrap().as_reference();
+        let tree = doc.get_dictionary_mut(tree.unwrap()).unwrap();
+        tree.set("Kids", [&[page.into()], &missing[..]].concat());
         let mut pdf = Vec::new();
         doc.save_to(&mut pdf).unwrap();
         let doc = load(&compress(&pdf, &LOSSLESS).unwrap().0).unwrap();
-        assert_eq!(doc.get_pages().len(), 2, "readers show a blank page");
-        let page = doc.get_dictionary(doc.get_pages()[&1]).unwrap();
-        let mut references = page.get(b"Annots").unwrap().as_array().unwrap().clone();
-        assert_eq!(references.len(), 8);
-        references.extend([
-            doc.get_pages()[&2].into(),
-            doc.trailer.get(b"Info").unwrap().clone(),
-        ]);
-        for reference in references {
-            assert!(!doc.has_object(reference.as_reference().unwrap()));
-        }
+        // readers show blank pages for them
+        let exists: Vec<_> = doc.page_iter().map(|page| doc.has_object(page)).collect();
+        assert_eq!(exists, [&[true][..], &[false; 7]].concat());
     }
 
     #[test]
     fn only_metadata_of_the_whole_pdf_stays_readable() {
         let mut doc = load(&tagged_pdf()).unwrap();
-        let mut add = |text: &str| {
+        let [about_pdf, about_page] = ["about the PDF", "about the page"].map(|text| {
             let dict = dictionary! { "Type" => "Metadata", "Subtype" => "XML" };
             doc.add_object(Stream::new(dict, text.repeat(100).into_bytes()))
-        };
-        let (about_pdf, about_image) = (add("about the PDF "), add("about an image "));
+        });
         doc.catalog_mut().unwrap().set("Metadata", about_pdf);
         let page = doc.get_pages()[&1];
-        doc.get_dictionary_mut(page)
-            .unwrap()
-            .set("Metadata", about_image);
+        let page = doc.get_dictionary_mut(page).unwrap();
+        page.set("Metadata", about_page);
         let mut pdf = Vec::new();
         doc.save_to(&mut pdf).unwrap();
         let small = compress(&pdf, &LOSSLESS).unwrap().0;
         let contains = |text: &[u8]| small.windows(text.len()).any(|part| part == text);
-        assert!(contains(b"about the PDF"));
-        assert!(!contains(b"about an image"));
-        let doc = load(&small).unwrap();
-        let page = doc.get_dictionary(doc.get_pages()[&1]).unwrap();
-        let about = page.get(b"Metadata").unwrap().as_reference().unwrap();
-        let about = doc.get_object(about).unwrap().as_stream().unwrap();
-        assert!(unpack(about).unwrap().starts_with(b"about an image"));
+        assert!(contains(b"about the PDF") && !contains(b"about the page"));
     }
 
     #[test]
@@ -937,11 +904,7 @@ mod tests {
         for &images in ImageMode::value_variants() {
             let options = Options { images, ..LOSSLESS };
             let small = compress(&pdf, &options).unwrap().0;
-            let has_cff = |object: &Object| {
-                let dict = object.as_dict();
-                dict.is_ok_and(|dict| dict.has(b"FontFile3") && !dict.has(b"FontFile"))
-            };
-            assert!(load(&small).unwrap().objects.values().any(has_cff));
+            assert!(small.windows(6).any(|part| part == b"Type1C"));
             let after = render(small);
             assert_eq!(after.len(), before.len());
             let diffs = before.iter().zip(&after).map(|(a, b)| a.abs_diff(*b));

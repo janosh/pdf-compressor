@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/janosh/pdf-compressor/840821cea3da4d2a4fa989732ebea071bfe1f988/assets/pdf-compressor.svg" alt="PDF Compressor" height=150>
+  <img src="https://raw.githubusercontent.com/janosh/pdf-compressor/main/.github/pdf-compressor.svg" alt="PDF Compressor" height=70>
 </p>
 
 <h3 align="center">

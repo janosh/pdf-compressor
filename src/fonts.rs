@@ -145,7 +145,7 @@ fn convert(font: &[u8]) -> Option<Vec<u8>> {
 
     let mut tokens = Tokens(&font);
     let (mut settings, mut subroutines) = (Settings::new(), HashMap::new());
-    let mut glyphs = Vec::new();
+    let (mut glyphs, mut depth) = (Vec::new(), 0);
     // a font that ends before its glyphs do is cut off
     loop {
         let token = tokens.next()?;
@@ -153,6 +153,10 @@ fn convert(font: &[u8]) -> Option<Vec<u8>> {
         match token {
             b"end" if has_glyphs => break,
             [b'/', name @ ..] if has_glyphs => glyphs.push((name, tokens.binary()?)),
+            // may never run
+            b"/Encoding" if depth > 0 => return None,
+            b"{" => depth += 1,
+            b"}" => depth -= 1,
             [b'/', ..] => settings.entry(token).or_default().push(tokens.clone()),
             b"dup" if !has_glyphs && settings.contains_key(&b"/Subrs"[..]) => {
                 let idx: i64 = parse(tokens.next()?)?;
@@ -177,9 +181,10 @@ fn convert(font: &[u8]) -> Option<Vec<u8>> {
     let subroutines = subroutines.into_iter();
     let subroutines = subroutines.map(|(idx, code)| Some((idx, decrypt(code)?)));
     let subroutines = subroutines.collect::<Option<_>>()?;
+    let mut steps_left = MAX_FONT_STEPS;
     let glyphs = glyphs.into_iter().map(|(name, code)| {
         let mut glyph = Glyph::default();
-        glyph.run(&decrypt(code)?, &subroutines)?;
+        glyph.run(&decrypt(code)?, &subroutines, &mut steps_left)?;
         Some((name, glyph.finish()?))
     });
     write(&settings, glyphs.collect::<Option<_>>()?)
@@ -216,8 +221,10 @@ struct Glyph {
     operators: Vec<(u8, Stems, Vec<Fixed>)>,
 }
 
-/// Subroutines that call others many times could take forever. Real glyphs need far less.
+/// Subroutines that call others many times could take forever and fill all memory. Real glyphs and
+/// fonts need far less.
 const MAX_STEPS: usize = 100_000;
+const MAX_FONT_STEPS: usize = 10_000_000;
 /// Most arguments a CFF operator may have.
 const MAX_ARGS: usize = 48;
 /// Second byte of the operator, the only one with two.
@@ -225,9 +232,15 @@ const FLEX: u8 = 35;
 
 impl Glyph {
     /// Execute Type 1 code. None if it doesn't finish the glyph.
-    fn run(&mut self, code: &[u8], subroutines: &HashMap<i64, Vec<u8>>) -> Option<()> {
+    fn run(
+        &mut self,
+        code: &[u8],
+        subroutines: &HashMap<i64, Vec<u8>>,
+        steps_left: &mut usize,
+    ) -> Option<()> {
         let mut calls = vec![code];
         for _ in 0..MAX_STEPS {
+            *steps_left = steps_left.checked_sub(1)?;
             let code = calls.last_mut()?;
             let mut next = || code.split_off_first().copied();
             match next() {
@@ -424,7 +437,8 @@ impl Glyph {
             out.push(*operator);
         }
         out.push(14);
-        Some(out)
+        // the longest that readers have to support
+        (out.len() < 1 << 16).then_some(out)
     }
 }
 
@@ -488,7 +502,9 @@ fn characters(mut encoding: Tokens<'_>) -> Option<BTreeMap<u8, &[u8]>> {
         match encoding.next()? {
             b"def" => return Some(names),
             b"readonly" => {}
-            b"0" => encoding.expect("1 255 { 1 index exch /.notdef put } for")?,
+            b"0" if names.is_empty() => {
+                encoding.expect("1 255 { 1 index exch /.notdef put } for")?;
+            }
             b"dup" => {
                 names.insert(parse(encoding.next()?)?, encoding.name()?);
                 encoding.expect("put")?;
@@ -699,7 +715,7 @@ pub mod tests {
         font.windows(data.len()).any(|part| part == data)
     }
 
-    fn font_with(b: &str, empty: &[String]) -> Vec<u8> {
+    fn font_with(b: &str, copies: &[String]) -> Vec<u8> {
         let entry = |name: &str, code: &str| {
             let code = encrypt(&assemble(code), 4330);
             let start = format!("{name} {} -| ", code.len());
@@ -712,9 +728,9 @@ pub mod tests {
             private.extend(entry(&format!("dup {idx}"), code));
         }
         private.extend(b"|- 2 index /CharStrings 4 dict dup begin\n");
-        let empty = empty.iter().map(|name| (&name[..], "0 260 hsbw endchar"));
+        let copies = copies.iter().map(|name| (&name[..], b));
         let glyphs = [("A", A), (".notdef", "0 250 hsbw endchar")].into_iter();
-        for (name, code) in glyphs.chain(empty).chain([("odd", b)]) {
+        for (name, code) in glyphs.chain(copies).chain([("odd", b)]) {
             private.extend(entry(&format!("/{name}"), code));
         }
         private.extend(b"end end readonly put noaccess put mark currentfile closefile\n");
@@ -729,7 +745,7 @@ pub mod tests {
 
     /// Shows an A for the codes of A and C, bars for B.
     pub fn type_1_font() -> Vec<u8> {
-        font_with(B, &["empty".into()])
+        font_with(B, &["copy".into()])
     }
 
     #[test]
@@ -748,10 +764,10 @@ pub mod tests {
         ];
         let b = "500 40 40 60 40 60 40 vstemhm cntrmask #11100000 40 hmoveto 40 500 -40 hlineto \
             100 hmoveto 40 500 -40 hlineto endchar";
-        let [missing, empty] = ["250 endchar", "260 endchar"].map(assemble);
+        let [missing, b] = ["250 endchar", b].map(assemble);
         assert!(contains(
             &font,
-            &index(&[missing, a.concat(), assemble(b), empty])
+            &index(&[missing, a.concat(), b.clone(), b])
         ));
         // [-15, 15, 700.5, 14.5], 0.0454545, [40], false
         let hinting = b"\x7c\x9a\x1e\x70\x0a\x5f\x1e\x14\xa5\xff\x06\xb3\x0a\x1e\x0a\x04\x54\x54\x5f\x0c\x09\x8b\x0c\x0e";
@@ -762,7 +778,7 @@ pub mod tests {
             &font,
             b"\x80\x02AB\x01C\x00\x22\x00\x00\x22\x01\x87\x01\x88"
         ));
-        assert!(contains(&font, b"oddemptyBy (c) me"));
+        assert!(contains(&font, b"oddcopyBy (c) me"));
     }
 
     #[test]
@@ -798,6 +814,14 @@ pub mod tests {
             ("[0.001 0 0", "[0.001 0"),
             (encoding, "StandardEncoding 256 array copy"),
             (encoding, "[/.notdef /A]"),
+            (
+                encoding,
+                &format!("256 array dup 67 /A put {}", &encoding[10..]),
+            ),
+            (
+                "/PaintType 0",
+                "/Unused {/Encoding StandardEncoding def} def /PaintType 0",
+            ),
             ("255 {1 index", "255 {2 index"),
             ("dup 67 /A put", "dup 67 /A pop"),
             ("dup 67 /A put", "67 /A put"),
@@ -815,13 +839,16 @@ pub mod tests {
         ] {
             assert_eq!(convert(&font_with(code, &[])), None, "{code}");
         }
-        // too many steps, glyphs, glyphs with the same name or stems
-        let convert_with = |code: &str, n_empty| {
-            let empty: Vec<_> = (0..n_empty).map(|idx| format!("empty{idx}")).collect();
-            convert(&font_with(&format!("0 500 hsbw {code}endchar"), &empty))
+        // too many steps, bytes, glyphs, glyphs with the same name or stems
+        let convert_with = |code: &str, n_copies| {
+            let copies: Vec<_> = (0..n_copies).map(|idx| format!("copy{idx}")).collect();
+            convert(&font_with(&format!("0 500 hsbw {code}endchar"), &copies))
         };
-        assert!(convert_with(&"dotsection ".repeat(9_000), 9_000).is_some());
+        assert!(convert_with(&"dotsection ".repeat(9_000), 1_000).is_some());
+        assert_eq!(convert_with(&"dotsection ".repeat(9_000), 1_200), None);
         assert_eq!(convert_with(&"dotsection ".repeat(100_000), 0), None);
+        assert!(convert_with(&"999 999 rlineto ".repeat(16_000), 0).is_some());
+        assert_eq!(convert_with(&"999 999 rlineto ".repeat(17_000), 0), None);
         assert_eq!(convert_with("", 64_000), None);
         assert_eq!(convert(&font_with(B, &["A".into()])), None);
         let lines = "1 2 rlineto ".repeat(25) + "closepath 5 hlineto ";

@@ -121,10 +121,13 @@ pub fn compress(pdf: &[u8], options: &Options) -> Result<(Vec<u8>, Report)> {
 // Objects have to keep their positions.
 fn tidy_header(pdf: &[u8]) -> Cow<'_, [u8]> {
     let mut pdf = Cow::Borrowed(pdf);
-    let line = pdf.split(|byte| b"\r\n".contains(byte)).next();
-    let line_len = line.map_or(0, <[u8]>::len);
-    if let Some(version_len) = pdf[..line_len].iter().position(|byte| *byte == b' ') {
-        pdf.to_mut()[version_len..line_len].fill(b'\n');
+    // other bytes may come first
+    let start = pdf.windows(5).position(|part| part == b"%PDF-");
+    let start = start.unwrap_or(pdf.len());
+    let line = pdf[start..].split(|byte| b"\r\n".contains(byte)).next();
+    let end = start + line.map_or(0, <[u8]>::len);
+    if let Some(version_len) = pdf[start..end].iter().position(|byte| *byte == b' ') {
+        pdf.to_mut()[start + version_len..end].fill(b'\n');
     }
     pdf
 }
@@ -511,7 +514,10 @@ mod tests {
         assert!(pdf.starts_with(b"%PDF-1.5\n%"));
         pdf[8..11].copy_from_slice(b" \n%");
         assert!(load(&pdf).is_err(), "tidy_header isn't needed anymore");
-        assert_eq!(compress(&pdf, &LOSSLESS).unwrap().0, expected);
+        for start in ["", "junk x "] {
+            let pdf = [start.as_bytes(), &pdf].concat();
+            assert_eq!(compress(&pdf, &LOSSLESS).unwrap().0, expected);
+        }
     }
 
     #[test]

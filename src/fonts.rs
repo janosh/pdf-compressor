@@ -352,8 +352,9 @@ impl Glyph {
             12 => {
                 let (divisor, number) = (self.stack.pop()?, self.stack.pop()?);
                 let ratio = (number as f64 / divisor as f64 * 65536.0).round();
-                self.stack
-                    .push(ratio.is_finite().then_some(ratio as Fixed)?);
+                // CFF can't store larger numbers and adding them up could overflow
+                let is_small = ratio.abs() < f64::from(i32::MAX);
+                self.stack.push(is_small.then_some(ratio as Fixed)?);
             }
             // PostScript code
             16 => {
@@ -749,8 +750,14 @@ pub mod tests {
         let mut out = Vec::new();
         for word in code.split_whitespace() {
             let number = |names: &str| names.split(' ').position(|name| name == word);
-            if let Ok(number) = word.parse::<Fixed>() {
-                push_number(&mut out, number << 16).unwrap();
+            if let Ok(number) = word.parse::<i32>() {
+                // Type 1 stores large numbers in its own way
+                if number.abs() > 1131 {
+                    out.push(255);
+                    out.extend(number.to_be_bytes());
+                } else {
+                    push_number(&mut out, Fixed::from(number) << 16).unwrap();
+                }
             } else if let Some(mask) = word.strip_prefix('#') {
                 out.push(u8::from_str_radix(mask, 2).unwrap());
             } else if let Some(operator) = number(OPERATORS[0]) {
@@ -984,6 +991,14 @@ pub mod tests {
         assert_eq!(convert_with(&"dotsection ".repeat(100_000), 0), None);
         assert!(convert_with(&"999 999 rlineto ".repeat(16_000), 0).is_some());
         assert_eq!(convert_with(&"999 999 rlineto ".repeat(17_000), 0), None);
+        // too large, also when added up
+        for (moves, count) in [
+            ("2147483647 1 32767 div 2 div div hmoveto ", 2),
+            ("2147483647 hmoveto ", 49_000),
+        ] {
+            let code = moves.repeat(count) + "1 hlineto ";
+            assert_eq!(convert_with(&code, 0), None, "{moves}");
+        }
         assert_eq!(convert_with("", 64_000), None);
         assert_eq!(convert(&font_with(B, &["A".into()])), None);
         let lines = "1 2 rlineto ".repeat(25) + "closepath 5 hlineto ";

@@ -413,6 +413,7 @@ mod tests {
     use lopdf::{Dictionary, dictionary};
 
     use super::*;
+    use crate::fonts::tests::{contains, type_1_font};
 
     const LOSSLESS: Options = Options {
         images: ImageMode::Keep,
@@ -428,6 +429,12 @@ mod tests {
             ..Default::default()
         };
         Document::load_mem_with_options(pdf, strict)
+    }
+
+    fn save(doc: &mut Document) -> Vec<u8> {
+        let mut pdf = Vec::new();
+        doc.save_to(&mut pdf).unwrap();
+        pdf
     }
 
     // One page showing two copies of the same logo, tagged for screen readers.
@@ -465,9 +472,7 @@ mod tests {
         };
         let catalog = doc.add_object(catalog);
         doc.trailer.set("Root", catalog);
-        let mut pdf = Vec::new();
-        doc.save_to(&mut pdf).unwrap();
-        pdf
+        save(&mut doc)
     }
 
     #[test]
@@ -529,8 +534,7 @@ mod tests {
         let tree = doc.catalog().unwrap().get(b"Pages").unwrap().as_reference();
         let tree = doc.get_dictionary_mut(tree.unwrap()).unwrap();
         tree.set("Kids", [&[page.into()], &missing[..]].concat());
-        let mut pdf = Vec::new();
-        doc.save_to(&mut pdf).unwrap();
+        let pdf = save(&mut doc);
         let doc = load(&compress(&pdf, &LOSSLESS).unwrap().0).unwrap();
         // readers show blank pages for them
         let exists: Vec<_> = doc.page_iter().map(|page| doc.has_object(page)).collect();
@@ -548,11 +552,9 @@ mod tests {
         let page = doc.get_pages()[&1];
         let page = doc.get_dictionary_mut(page).unwrap();
         page.set("Metadata", about_page);
-        let mut pdf = Vec::new();
-        doc.save_to(&mut pdf).unwrap();
+        let pdf = save(&mut doc);
         let small = compress(&pdf, &LOSSLESS).unwrap().0;
-        let contains = |text: &[u8]| small.windows(text.len()).any(|part| part == text);
-        assert!(contains(b"about the PDF") && !contains(b"about the page"));
+        assert!(contains(&small, b"about the PDF") && !contains(&small, b"about the page"));
         let doc = load(&small).unwrap();
         let is_kept = |object: &Object| {
             let data = object.as_stream().ok().and_then(unpack);
@@ -683,8 +685,7 @@ mod tests {
                 stream.set_content(tile.repeat(25));
             }
         }
-        let mut pdf = Vec::new();
-        doc.save_to(&mut pdf).unwrap();
+        let pdf = save(&mut doc);
         let doc = load(&compress(&pdf, &LOSSLESS).unwrap().0).unwrap();
         let mut streams = doc.objects.values().filter_map(|obj| obj.as_stream().ok());
         let scan = streams.find(|stream| is_scan(stream)).unwrap();
@@ -703,8 +704,7 @@ mod tests {
         trailer.extend(&doc.trailer);
         doc.trailer = trailer;
         doc.reference_table.cross_reference_type = XrefType::CrossReferenceTable;
-        let mut pdf = Vec::new();
-        doc.save_to(&mut pdf).unwrap();
+        let pdf = save(&mut doc);
         let small = compress(&pdf, &LOSSLESS).unwrap().0;
         // the objects take about 25 kB, an uncompressed table would add 21 kB
         assert!(small.len() < 30_000, "{}", small.len());
@@ -727,7 +727,7 @@ mod tests {
     fn fonts(doc: &mut Document) -> Dictionary {
         let font =
             dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" };
-        let file = crate::fonts::tests::type_1_font();
+        let file = type_1_font();
         let file = Stream::new(dictionary! { "Length1" => 1 }, file);
         let descriptor = dictionary! {
             "Type" => "FontDescriptor", "FontName" => "Test", "Flags" => 4,
@@ -841,9 +841,7 @@ mod tests {
         );
         let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
         doc.trailer.set("Root", catalog);
-        let mut pdf = Vec::new();
-        doc.save_to(&mut pdf).unwrap();
-        pdf
+        save(&mut doc)
     }
 
     #[test]
@@ -858,7 +856,7 @@ mod tests {
             .map(|image| {
                 let filters = image.filters().unwrap().concat();
                 let filters = String::from_utf8(filters).unwrap();
-                let is_progressive = image.content.windows(2).any(|part| part == [0xff, 0xc2]);
+                let is_progressive = contains(&image.content, &[0xff, 0xc2]);
                 match filters.as_str() {
                     "FlateDecode" if image.dict.has(b"DecodeParms") => "predicted".to_owned(),
                     "DCTDecode" if is_progressive => "progressive".to_owned(),

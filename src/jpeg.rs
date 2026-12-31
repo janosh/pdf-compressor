@@ -619,6 +619,7 @@ mod tests {
     use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 
     use super::*;
+    use crate::fonts::tests::contains;
 
     fn n_channels(kind: ColorType) -> usize {
         match kind {
@@ -689,10 +690,7 @@ mod tests {
             let channels = n_channels(kind);
             let [before, after] = [&jpeg, &packed].map(|jpeg| decode_jpeg(jpeg, channels).unwrap());
             assert!(before.data == after.data, "{case}");
-            assert!(
-                packed.windows(13).any(|part| part == b"kept metadata"),
-                "{case}"
-            );
+            assert!(contains(&packed, b"kept metadata"), "{case}");
             // it's progressive now
             assert_eq!(repack(&packed), None, "{case}");
         }

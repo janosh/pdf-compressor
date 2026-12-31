@@ -1,6 +1,7 @@
 //! Batch-compress PDFs on this machine, without uploading them anywhere.
 
 mod files;
+mod fonts;
 mod images;
 mod jpeg;
 mod pdf;

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/janosh/pdf-compressor/840821cea3da4d2a4fa989732ebea071bfe1f988/assets/pdf-compressor.svg" alt="PDF Compressor" height=150>
+  <img src="https://raw.githubusercontent.com/janosh/pdf-compressor/main/.github/pdf-compressor.svg" alt="PDF Compressor" height=70>
 </p>
 
 <h3 align="center">
@@ -70,6 +70,8 @@ It's lossless and replaces files only if they get more than 10% smaller. To also
 
 Lossless compression repacks text, fonts, graphics and uncompressed data at the highest level, stores repeated content such as logos and fonts only once and drops data no page refers to. Baseline JPEGs are repacked as progressive ones and other 8-bit images as differences between neighboring pixels, as in PNG files, where that's smaller. Both keep every pixel. Black-and-white images such as faxes and scans are stored as JBIG2 where that's smaller, keeping every pixel. JBIG2's "similar letters" mode, which has made scanners swap digits, is never used.
 
+Type 1 fonts, the kind most LaTeX PDFs embed, are converted to CFF if that makes them smaller. Fonts with unusual features stay as they are. Both formats store the same outlines, widths and hints, but Type 1 encrypts them, which keeps them from being compressed. This often halves the size of LaTeX documents without photos. TrueType fonts lose tables that PDF readers don't use, such as kerning and names, if that makes them smaller.
+
 With `--images`, images shown at a higher resolution than the target are scaled down, then saved as JPEG at the lowest quality that still looks like the scaled image. That's decided per image by comparing small patches in a perceptual color space at two zoom levels, checking for lost detail, shifted colors and noise in smooth areas. The worst patch counts, so one blurred label or washed-out line is enough to reject a quality level. A similar, more tolerant check keeps the resolution higher where scaling down to the target would blur fine text or lines. Black-and-white images are never scaled down.
 
 Compressed PDFs use features of PDF 1.5, so they no longer conform to PDF/A-1. They also aren't linearized ("optimized for fast web view").
@@ -81,15 +83,3 @@ v0.5 and earlier sent PDFs to the iLovePDF API. Compression is now local, so:
 - `--set-api-key`, `--report-quota`, `ILOVEPDF_PUBLIC_KEY` and `ILOVEPDF_API_URL` are gone. You can delete `~/.config/pdf-compressor/api-key`.
 - `--compression-level` was replaced by `--images`. The default no longer touches images. Use `--images 150dpi` for sizes closest to the old default.
 - Signed PDFs, and protected ones without `--password`, are refused.
-
-## Migrating from v0.4 (Python)
-
-v0.5 is a Rust rewrite. The CLI keeps its flags with these exceptions:
-
-- The Python API (`from pdf_compressor import compress, Compress`) is gone. Call the CLI via `subprocess`.
-- `--verbose`, `--on-no-files` and `--on-bad-files` were removed: finding no PDFs exits 0 silently, passing a non-PDF file is an error, and results always show paths as given.
-- `--debug` was removed.
-- `--outdir` now actually places the compressed PDFs there (it previously only changed where the download was staged).
-- `--write-stats-path` writes CSV only (no more JSON/Excel/HTML or pandas dependency), and other extensions are an error instead of silently writing nothing.
-- `.pdfa`/`.pdfx` extensions are no longer picked up; only `.pdf` (any case).
-- Errors exit with code 1 and a one-line message instead of a Python traceback.

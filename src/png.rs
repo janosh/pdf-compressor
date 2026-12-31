@@ -1,10 +1,13 @@
 //! Stores 8-bit images like PNG does: each value as its difference from a neighboring one, which
 //! compresses better.
 
+use std::io::Write;
+
+use flate2::Compression;
+use flate2::write::ZlibEncoder;
 use lopdf::{Object, Stream, dictionary};
 
 use crate::images::dimensions;
-use crate::pdf::{deflate, unpack};
 
 /// Store an 8-bit image that way if it gets smaller. `pixels` is its uncompressed data.
 pub fn shrink(image: &mut Stream, pixels: &[u8]) {
@@ -30,8 +33,7 @@ pub fn shrink(image: &mut Stream, pixels: &[u8]) {
     smaller.dict.set("Filter", "FlateDecode");
     smaller.dict.set("DecodeParms", parms);
     // the settings take about 50 bytes, too much for some of the smallest images
-    let is_smaller = smaller.content.len() + 50 < image.content.len();
-    if is_smaller && unpack(&smaller).is_some_and(|unpacked| unpacked == pixels) {
+    if smaller.content.len() + 50 < image.content.len() {
         *image = smaller;
     }
 }
@@ -52,7 +54,8 @@ fn closest_neighbor(left: u8, above: u8, corner: u8) -> u8 {
 
 /// Compress rows of pixels. PDF readers can undo it if told that PNG predictors were used.
 fn pack(pixels: &[u8], row_len: usize, channels: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(pixels.len() + pixels.len() / row_len);
+    // compressed row by row, since large images take a lot of memory
+    let mut out = ZlibEncoder::new(Vec::new(), Compression::best());
     let blank = vec![0; row_len];
     let mut above = &blank[..];
     // PNG's predictor 3, the mean of left and above, would make most images larger
@@ -76,15 +79,36 @@ fn pack(pixels: &[u8], row_len: usize, channels: usize) -> Vec<u8> {
                 .map(|&value| value.cast_signed().unsigned_abs());
             sizes.map(u64::from).sum()
         };
-        out.extend(candidates.iter().min_by_key(cost).expect("there are four"));
+        let best = candidates.iter().min_by_key(cost).expect("there are four");
+        out.write_all(best).expect("writing to a Vec can't fail");
         above = row;
     }
-    deflate(&out)
+    out.finish().expect("writing to a Vec can't fail")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pdf::{deflate, inflate, unpack};
+
+    #[test]
+    fn every_predictor_can_be_undone() {
+        let noise = |idx: usize| (idx * idx / 7 * 31) as u8;
+        let value = |idx: usize| match idx / 150 % 4 {
+            0 => noise(idx) % 9,            // small values
+            1 => (idx % 150 / 3 * 9) as u8, // like the pixel to the left
+            _ => noise(idx % 150),          // the second time like the one above
+        };
+        let pixels: Vec<_> = (0..6000).map(value).collect();
+        let packed = pack(&pixels, 150, 3);
+        let rows = inflate(&packed).unwrap();
+        for predictor in [0, 1, 2] {
+            assert!(rows.iter().step_by(151).any(|used| *used == predictor));
+        }
+        let parms = dictionary! { "Predictor" => 15, "Colors" => 3, "Columns" => 50 };
+        let dict = dictionary! { "Filter" => "FlateDecode", "DecodeParms" => parms };
+        assert_eq!(unpack(&Stream::new(dict, packed)).unwrap(), pixels);
+    }
 
     #[test]
     fn images_shrink_and_keep_every_value() {

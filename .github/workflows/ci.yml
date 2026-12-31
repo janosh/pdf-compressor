@@ -157,7 +157,7 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
 
-      - uses: astral-sh/setup-uv@v10
+      - uses: astral-sh/setup-uv@v10.4.2 # v10 publishes no moving major tags
 
       # trusted publisher configured on pypi.org for this repo + workflow; --check-url skips
       # files PyPI already has, so re-runs don't fail

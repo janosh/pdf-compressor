@@ -80,7 +80,7 @@ fn drop_unused_tables(font: &[u8]) -> Option<Vec<u8>> {
     for number in [n_kept, covered, n_steps, 16 * n_kept - covered] {
         out.extend(number.to_be_bytes());
     }
-    let mut tables = Vec::new();
+    let (mut tables, mut head) = (Vec::new(), None);
     for mut entry in entries {
         let [start, len] = [8, 12].map(|at| {
             let number = entry[at..at + 4].as_array().expect("4 bytes");
@@ -89,6 +89,9 @@ fn drop_unused_tables(font: &[u8]) -> Option<Vec<u8>> {
         let position = (12 + 16 * usize::from(n_kept) + tables.len()) as u32;
         entry[8..12].copy_from_slice(&position.to_be_bytes());
         out.extend(entry);
+        if entry[..4] == *b"head" {
+            head = Some(position as usize);
+        }
         tables.extend(font.get(start..start + len)?);
         tables.resize(tables.len().next_multiple_of(4), 0);
         // tables may share data, which would be repeated here
@@ -97,7 +100,22 @@ fn drop_unused_tables(font: &[u8]) -> Option<Vec<u8>> {
         }
     }
     out.extend(tables);
+    // a number in this table makes the whole font add up to a fixed sum
+    let missing = CHECKSUM.wrapping_sub(checksum(&out));
+    let number = out.get_mut(head? + 8..)?.first_chunk_mut::<4>()?;
+    *number = u32::from_be_bytes(*number)
+        .wrapping_add(missing)
+        .to_be_bytes();
     Some(out)
+}
+
+const CHECKSUM: u32 = 0xB1B0_AFBA;
+
+fn checksum(font: &[u8]) -> u32 {
+    let numbers = font.as_chunks::<4>().0.iter();
+    numbers.fold(0, |sum, number| {
+        sum.wrapping_add(u32::from_be_bytes(*number))
+    })
 }
 
 // === Type 1 parser ===
@@ -829,11 +847,18 @@ pub mod tests {
             }
             [entries, data].concat()
         };
-        let [glyf, head, maxp]: [(&[u8], &[u8]); 3] =
-            [(b"glyf", b"shapes"), (b"head", b"size"), (b"maxp", b"3")];
+        let [glyf, head, maxp]: [(&[u8], &[u8]); 3] = [
+            (b"glyf", b"shapes"),
+            (b"head", b"size and sum"),
+            (b"maxp", b"3"),
+        ];
         let full = font(&[(b"GPOS", &[7; 999]), glyf, head, maxp, (b"name", b"Test")]);
-        let small = font(&[glyf, head, maxp]);
-        assert_eq!(drop_unused_tables(&full), Some(small.clone()));
+        let mut small = font(&[glyf, head, maxp]);
+        let dropped = drop_unused_tables(&full).unwrap();
+        assert_eq!(checksum(&dropped), CHECKSUM);
+        let sum = 12 + 3 * 16 + 8 + 8; // after 3 entries, glyf and the start of head
+        small[sum..sum + 4].copy_from_slice(&dropped[sum..sum + 4]);
+        assert_eq!(dropped, small);
         assert_eq!(drop_unused_tables(&small), None);
         for length in 0..full.len() - 8 {
             assert_eq!(drop_unused_tables(&full[..length]), None, "{length}");
